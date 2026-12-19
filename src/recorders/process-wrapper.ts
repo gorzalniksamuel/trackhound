@@ -107,9 +107,15 @@ export class ProcessWrapper extends EventEmitter {
         resolve(exitCodeFor(code, signal));
       });
 
-      this.child.on("error", (err: Error) => {
-        this.emit("error", err);
-        reject(err);
+      this.child.on("error", (err: NodeJS.ErrnoException) => {
+        // Not re-emitted as "error": without a listener EventEmitter would
+        // throw and the run could never be cleaned up.
+        this.emit("spawn-error", err);
+        reject(
+          err.code === "ENOENT"
+            ? new Error(`Command not found: ${command}`)
+            : err
+        );
       });
     });
   }
@@ -147,6 +153,6 @@ export class ProcessWrapper extends EventEmitter {
   }
 
   isRunning(): boolean {
-    return this.child ? !this.child.killed : false;
+    return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
   }
 }

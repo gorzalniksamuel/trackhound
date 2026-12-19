@@ -7,6 +7,7 @@ import { EventEmitter } from "events";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { nanoid } from "nanoid";
+import { constants as osConstants } from "os";
 import { ProcessWrapper } from "../recorders/process-wrapper.js";
 import { FilesystemMonitor } from "../recorders/filesystem-monitor.js";
 import { SecretDetector } from "../recorders/secret-detector.js";
@@ -36,6 +37,7 @@ export class Trackhound extends EventEmitter {
   private warnings: string[] = [];
   private commands: Array<{ ts: string; command: string }> = [];
   private agentArgv: string[] = [];
+  private pendingSignal?: NodeJS.Signals;
   private filesModified = 0;
   private secretsAccessed = 0;
   private networkConnections = 0;
@@ -77,16 +79,18 @@ export class Trackhound extends EventEmitter {
     }
     this.agentArgv = agentArgv;
 
-    await this.initialize();
-
     const removeSignalHandlers = this.installSignalHandlers();
 
     try {
+      await this.initialize();
+
       // Start recording
       await this.startRecording();
       
-      // Run the agent
-      const exitCode = await this.executeAgent(agentArgv);
+      // Run the agent, unless we were told to stop while still setting up
+      const exitCode = this.pendingSignal
+        ? 128 + (osConstants.signals[this.pendingSignal] ?? 0)
+        : await this.executeAgent(agentArgv);
       
       // Stop recording
       await this.stopRecording();
@@ -108,14 +112,23 @@ export class Trackhound extends EventEmitter {
    * finalized (manifest + report) once the agent has exited.
    */
   private installSignalHandlers(): () => void {
+    const forward = (signal: NodeJS.Signals) => {
+      if (this.processWrapper.isRunning()) {
+        this.processWrapper.kill(signal);
+      } else {
+        // Agent not started yet: remember it so we never launch it
+        this.pendingSignal = signal;
+      }
+    };
     const onSigint = () => {
       // Ctrl-C in a terminal is delivered to the whole foreground process
-      // group, so the agent already has it; only forward when it was sent
-      // to trackhound alone.
-      if (!process.stdin.isTTY) this.processWrapper.kill("SIGINT");
+      // group, so a running agent already has it; forwarding it again would
+      // look like a second Ctrl-C to the agent.
+      if (process.stdin.isTTY && this.processWrapper.isRunning()) return;
+      forward("SIGINT");
     };
-    const onSigterm = () => this.processWrapper.kill("SIGTERM");
-    const onSighup = () => this.processWrapper.kill("SIGHUP");
+    const onSigterm = () => forward("SIGTERM");
+    const onSighup = () => forward("SIGHUP");
 
     process.on("SIGINT", onSigint);
     process.on("SIGTERM", onSigterm);

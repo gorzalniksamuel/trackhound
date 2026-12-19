@@ -71,6 +71,16 @@ describe("trackhound cli", () => {
     expect(readManifest(cwd).run.exitCode).toBe(3);
   });
 
+  it("fails cleanly when the agent command does not exist", () => {
+    const res = spawnSync(process.execPath, [CLI, "run", "--", "no-such-agent-binary-xyz"], {
+      cwd,
+      encoding: "utf-8",
+    });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("Command not found: no-such-agent-binary-xyz");
+    expect(res.stderr).not.toContain("Unhandled");
+  });
+
   it("shows the same risk score in the summary and the report", () => {
     const run = spawnSync(
       process.execPath,
