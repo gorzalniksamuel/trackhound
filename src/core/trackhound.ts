@@ -7,6 +7,7 @@ import { EventEmitter } from "events";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { nanoid } from "nanoid";
+import { constants as osConstants } from "os";
 import { ProcessWrapper } from "../recorders/process-wrapper.js";
 import { FilesystemMonitor } from "../recorders/filesystem-monitor.js";
 import { SecretDetector } from "../recorders/secret-detector.js";
@@ -14,6 +15,7 @@ import { PassiveNetworkMonitor } from "../recorders/network-proxy.js";
 import { PolicyEngine } from "../policies/policy-engine.js";
 import { TraceWriter } from "./trace-writer.js";
 import { OpenClawAdapter } from "../adapters/openclaw.js";
+import { calculateRisk } from "./risk.js";
 import { RunManifest, TrackhoundOptions, RunResult, AgentEvent, FileEvent } from "../types/index.js";
 
 export interface TrackhoundConfig extends TrackhoundOptions {
@@ -34,6 +36,8 @@ export class Trackhound extends EventEmitter {
   private openclawAdapter?: OpenClawAdapter;
   private warnings: string[] = [];
   private commands: Array<{ ts: string; command: string }> = [];
+  private agentArgv: string[] = [];
+  private pendingSignal?: NodeJS.Signals;
   private filesModified = 0;
   private secretsAccessed = 0;
   private networkConnections = 0;
@@ -64,15 +68,29 @@ export class Trackhound extends EventEmitter {
     }
   }
 
-  async run(agentCommand: string): Promise<RunResult> {
-    await this.initialize();
-    
+  /**
+   * Record a run of the given agent command.
+   * `agentArgv` is the command exactly as the user typed it after `--`;
+   * it is executed without a shell so quoting and spaces survive.
+   */
+  async run(agentArgv: string[]): Promise<RunResult> {
+    if (agentArgv.length === 0 || !agentArgv[0]) {
+      throw new Error("No agent command specified");
+    }
+    this.agentArgv = agentArgv;
+
+    const removeSignalHandlers = this.installSignalHandlers();
+
     try {
+      await this.initialize();
+
       // Start recording
       await this.startRecording();
       
-      // Run the agent
-      const exitCode = await this.executeAgent(agentCommand);
+      // Run the agent, unless we were told to stop while still setting up
+      const exitCode = this.pendingSignal
+        ? 128 + (osConstants.signals[this.pendingSignal] ?? 0)
+        : await this.executeAgent(agentArgv);
       
       // Stop recording
       await this.stopRecording();
@@ -84,7 +102,43 @@ export class Trackhound extends EventEmitter {
     } catch (error) {
       await this.cleanup();
       throw error;
+    } finally {
+      removeSignalHandlers();
     }
+  }
+
+  /**
+   * Keep trackhound alive when it is interrupted, so the run is still
+   * finalized (manifest + report) once the agent has exited.
+   */
+  private installSignalHandlers(): () => void {
+    const forward = (signal: NodeJS.Signals) => {
+      if (this.processWrapper.isRunning()) {
+        this.processWrapper.kill(signal);
+      } else {
+        // Agent not started yet: remember it so we never launch it
+        this.pendingSignal = signal;
+      }
+    };
+    const onSigint = () => {
+      // Ctrl-C in a terminal is delivered to the whole foreground process
+      // group, so a running agent already has it; forwarding it again would
+      // look like a second Ctrl-C to the agent.
+      if (process.stdin.isTTY && this.processWrapper.isRunning()) return;
+      forward("SIGINT");
+    };
+    const onSigterm = () => forward("SIGTERM");
+    const onSighup = () => forward("SIGHUP");
+
+    process.on("SIGINT", onSigint);
+    process.on("SIGTERM", onSigterm);
+    process.on("SIGHUP", onSighup);
+
+    return () => {
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+      process.off("SIGHUP", onSighup);
+    };
   }
 
   private async initialize(): Promise<void> {
@@ -150,14 +204,16 @@ export class Trackhound extends EventEmitter {
     this.emit("recording-started", { runId: this.config.runId });
   }
 
-  private async executeAgent(agentCommand: string): Promise<number> {
-    const parts = agentCommand.trim().split(/\s+/);
-    const command = parts[0];
-    const args = parts.slice(1);
+  private async executeAgent(agentArgv: string[]): Promise<number> {
+    const [command, ...args] = agentArgv;
+
+    // A single argument containing spaces (`trackhound run "npm test"`) is a
+    // shell command line; anything else is run directly, with no shell.
+    const shell = args.length === 0 && /\s/.test(command);
 
     return await this.processWrapper.spawn(command, args, {
       cwd: process.cwd(),
-      shell: true,
+      shell,
     });
   }
 
@@ -183,7 +239,13 @@ export class Trackhound extends EventEmitter {
     const gitInfo = await this.getGitInfo();
     
     // Calculate risk score
-    const riskScore = this.calculateRiskScore();
+    const riskScore = calculateRisk({
+      filesModified: this.filesModified,
+      commandsRun: this.commands.length,
+      networkConnections: this.networkConnections,
+      secretsAccessed: this.secretsAccessed,
+      warnings: this.warnings.length,
+    });
     
     // Generate summary
     const summary = {
@@ -207,7 +269,7 @@ export class Trackhound extends EventEmitter {
       },
       agent: {
         name: this.config.agent || "unknown",
-        command: (this.commands[0]?.command || "").split(" "),
+        command: this.agentArgv,
       },
       repo: {
         root: process.cwd(),
@@ -294,28 +356,6 @@ export class Trackhound extends EventEmitter {
     
     this.events.push(event);
     this.traceWriter.writeEvent(event);
-  }
-
-  private calculateRiskScore(): { score: number; level: string } {
-    let score = 0;
-    
-    // Risk factors
-    score += this.filesModified * 1;
-    score += this.commands.length * 0.5;
-    score += this.networkConnections * 2;
-    score += this.secretsAccessed * 10;
-    score += this.warnings.length * 3;
-    
-    // Determine level
-    let level = "Low 🟢";
-    if (score >= 10) {
-      level = "Medium 🟡";
-    }
-    if (score >= 25) {
-      level = "High 🔴";
-    }
-    
-    return { score, level };
   }
 
   private async captureGitBefore(): Promise<void> {

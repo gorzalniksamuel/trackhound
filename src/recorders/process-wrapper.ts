@@ -5,6 +5,7 @@
 
 import { spawn, SpawnOptions, ChildProcess } from "child_process";
 import { EventEmitter } from "events";
+import { constants as osConstants } from "os";
 import * as fs from "fs/promises";
 import * as path from "path";
 
@@ -19,6 +20,13 @@ interface ProcessEvent {
   args: string[];
   cwd: string;
   timestamp: number;
+}
+
+/** Shell convention: a process killed by signal N exits with 128 + N. */
+function exitCodeFor(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code;
+  if (signal) return 128 + (osConstants.signals[signal] ?? 0);
+  return 0;
 }
 
 export class ProcessWrapper extends EventEmitter {
@@ -52,7 +60,7 @@ export class ProcessWrapper extends EventEmitter {
       const spawnOptions: SpawnOptions = {
         cwd,
         env: { ...process.env, ...options.env, FORCE_COLOR: "1" },
-        shell: options.shell ?? true,
+        shell: options.shell ?? false,
         stdio: ["inherit", "pipe", "pipe"],
       };
 
@@ -82,13 +90,13 @@ export class ProcessWrapper extends EventEmitter {
         process.stderr.write(str);
       });
 
-      // Handle exit
-      this.child.on("exit", async (code: number | null, signal: NodeJS.Signals | null) => {
+      // "close" fires after stdout/stderr are drained, so no output is lost
+      this.child.on("close", async (code: number | null, signal: NodeJS.Signals | null) => {
         const duration = Date.now() - this.startTime!;
         await this.saveOutput();
         
         this.emit("exit", { 
-          code: code ?? (signal ? 1 : 0), 
+          code: exitCodeFor(code, signal),
           signal,
           duration,
           stdout: this.stdoutData,
@@ -96,12 +104,18 @@ export class ProcessWrapper extends EventEmitter {
           commands: this.commands,
         });
         
-        resolve(code ?? (signal ? 1 : 0));
+        resolve(exitCodeFor(code, signal));
       });
 
-      this.child.on("error", (err: Error) => {
-        this.emit("error", err);
-        reject(err);
+      this.child.on("error", (err: NodeJS.ErrnoException) => {
+        // Not re-emitted as "error": without a listener EventEmitter would
+        // throw and the run could never be cleaned up.
+        this.emit("spawn-error", err);
+        reject(
+          err.code === "ENOENT"
+            ? new Error(`Command not found: ${command}`)
+            : err
+        );
       });
     });
   }
@@ -139,6 +153,6 @@ export class ProcessWrapper extends EventEmitter {
   }
 
   isRunning(): boolean {
-    return this.child ? !this.child.killed : false;
+    return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
   }
 }

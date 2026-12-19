@@ -1,8 +1,16 @@
 {
   "name": "trackhound",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Sniff out what your AI agent is doing - know exactly what your AI agent did",
+  "type": "module",
   "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "bin": {
     "trackhound": "dist/cli.js",
     "th": "dist/cli.js"
@@ -11,11 +19,12 @@
     "build": "tsc",
     "watch": "tsc --watch",
     "dev": "tsx src/cli.ts",
-    "test": "vitest --run",
-    "lint": "eslint src/**/*.ts",
-    "format": "prettier --write src/**/*.ts",
+    "test": "npm run build && vitest --run",
+    "lint": "eslint \"src/**/*.ts\"",
+    "format": "prettier --write \"src/**/*.ts\"",
     "typecheck": "tsc --noEmit",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build"
   },
   "keywords": [
     "ai",
@@ -33,7 +42,7 @@
     "developer-tools"
   ],
   "author": "Samuel Gorzalnik <gorzalniksamuel@gmail.com>",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gorzalniksamuel/trackhound.git"
@@ -43,10 +52,9 @@
   },
   "homepage": "https://github.com/gorzalniksamuel/trackhound#readme",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "devDependencies": {
-    "@types/chokidar": "^1.7.5",
     "@types/node": "^20.19.40",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",

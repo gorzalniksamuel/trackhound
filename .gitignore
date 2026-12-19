@@ -1,6 +1,5 @@
 # Dependencies
 node_modules/
-package-lock.json
 yarn.lock
 pnpm-lock.yaml
 
@@ -29,8 +28,9 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Trailhound runtime
+# Trackhound runtime
 .trackhound/
+.trailhound/
 
 # Logs
 logs/

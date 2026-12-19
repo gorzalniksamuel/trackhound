@@ -9,16 +9,19 @@ import chalk from "chalk";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { Trackhound } from "./core/trackhound.js";
-import { RunStore } from "./core/run-store.js";
 import { ReportGenerator } from "./reports/report-generator.js";
 import { RunManifest } from "./types/index.js";
+import { VERSION } from "./version.js";
 
 const program = new Command();
 
 program
   .name("trackhound")
   .description("Sniff out what your AI agent is doing")
-  .version("0.1.0");
+  .version(VERSION)
+  // Lets everything after the agent command reach the agent untouched,
+  // e.g. `trackhound run codex --model x` without needing `--`.
+  .enablePositionalOptions();
 
 program
   .command("run")
@@ -27,10 +30,9 @@ program
   .option("-a, --agent <agent>", "Specify agent type (codex, claude, opencode, openclaw)")
   .option("-m, --mode <mode>", "Recording mode (record, warn, enforce)", "record")
   .argument("<command...>", "Agent command to run")
+  .passThroughOptions()
   .action(async (args: string[], options) => {
-    const agentCommand = args.join(" ").trim();
-    
-    if (!agentCommand) {
+    if (args.length === 0 || !args[0].trim()) {
       console.error(chalk.red("Error: No agent command specified"));
       process.exit(1);
     }
@@ -44,7 +46,7 @@ program
     });
 
     try {
-      const result = await trackhound.run(agentCommand);
+      const result = await trackhound.run(args);
       
       console.log("\n" + chalk.green("✅ Recording complete!"));
       console.log(chalk.gray(`Run ID: ${result.runId}`));
@@ -55,7 +57,10 @@ program
         console.log("\n" + chalk.yellow("⚠️  Warnings:"));
         result.warnings.forEach(w => console.log(chalk.yellow(`  - ${w}`)));
       }
-      
+
+      // Exit with the agent's own status so scripts and CI see its failures
+      process.exitCode = result.exitCode;
+
     } catch (error: any) {
       console.error(chalk.red("\n❌ Recording failed:"), error.message || error);
       process.exit(1);
@@ -69,7 +74,6 @@ program
   .option("--html", "Generate HTML report")
   .option("--json", "Output as JSON")
   .action(async (runId: string | undefined, options: { html?: boolean; json?: boolean }) => {
-    const store = new RunStore();
     const targetRunId = runId || await getLatestRunId();
     
     if (!targetRunId) {
