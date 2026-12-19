@@ -60,6 +60,8 @@ export interface RunSummary {
   commandsRun: number;
   networkConnections: number;
   secretsAccessed: number;
+  riskScore?: number;
+  riskLevel?: string;
 }
 
 // ============================================================================

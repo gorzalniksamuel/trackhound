@@ -5,7 +5,29 @@
 Know exactly what your AI agent did—before you review the diff.
 
 [![CI](https://github.com/gorzalniksamuel/trackhound/actions/workflows/ci.yml/badge.svg)](https://github.com/gorzalniksamuel/trackhound/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg)](LICENSE)
+
+---
+
+## Project status
+
+Trackhound is early (v0.2.x). This is what the current release actually does:
+
+| Area | Status |
+|------|--------|
+| Wrap any CLI command, pass its arguments through, return its exit code | ✅ Works |
+| Run manifest, Markdown and HTML report, `list` / `report` | ✅ Works |
+| File writes and deletes in recently changed, non-hidden paths | 🟡 Partial |
+| `git diff` before and after the run (tracked files only) | 🟡 Partial |
+| Secret detection (path patterns, on written files only) | 🟡 Partial |
+| Network connections (machine-wide `lsof` polling, IPs only) | 🟡 Partial |
+| File *reads*, commands run inside the agent, package installs | ❌ Not yet |
+| Interactive terminal (PTY) capture and `terminal.cast` | ❌ Not yet |
+| Policy enforcement (`warn` / `enforce`) | ❌ Not yet |
+| `replay`, `compare`, TUI, MCP proxy | ❌ Not yet |
+
+The sections below describe where the project is heading; anything not marked
+as working above is roadmap.
 
 ---
 
@@ -19,7 +41,7 @@ AI coding agents are evolving from autocomplete into autonomous operators. You t
 - Access secrets and credentials
 - Run shell commands in your environment
 
-**Trackhound tracks everything:**
+**What Trackhound is built to track:**
 
 - 📁 **Files touched** - Reads, writes, deletes across your repo
 - 🖥️ **Commands run** - Shell executions with args and exit codes
@@ -41,7 +63,7 @@ npm install -g trackhound
 trackhound run -- codex
 
 # Record Claude Code
-trackhound run -- claude-code
+trackhound run -- claude
 
 # View the report
 trackhound report
@@ -50,6 +72,8 @@ trackhound report
 ---
 
 ## Example Report
+
+*Target output — the current report covers the summary counts, warnings and git state.*
 
 ```
 Run: fix-auth-bug
@@ -92,12 +116,12 @@ Like a bloodhound tracking a scent, **Trackhound follows the trail** your AI age
 
 | Agent | Status | Notes |
 |-------|--------|-------|
-| [OpenAI Codex](https://github.com/openai/codex) | ✅ Works | CLI wrapper mode |
-| [Claude Code](https://github.com/anthropics/claude-code) | ✅ Works | Native PTY capture |
-| [OpenCode](https://github.com/opencode-ai/opencode) | ✅ Works | Generic process wrapper |
-| [OpenClaw](https://github.com/openclaw/openclaw) | ✅ Works | Detects delegated sub-agents |
+| [OpenAI Codex](https://github.com/openai/codex) | 🟡 Basic | Generic process wrapper |
+| [Claude Code](https://github.com/anthropics/claude-code) | 🟡 Basic | Generic process wrapper; output is piped, not a PTY |
+| [OpenCode](https://github.com/opencode-ai/opencode) | 🟡 Basic | Generic process wrapper |
+| [OpenClaw](https://github.com/openclaw/openclaw) | 🟡 Basic | Parses output for delegated sub-agents (`--agent openclaw`) |
 | Pipedream / Pi | 🔄 Planned | Via OpenClaw integration |
-| Custom agents | ✅ Works | Any CLI-process agent |
+| Custom agents | 🟡 Basic | Any non-interactive CLI process |
 
 ---
 
@@ -106,22 +130,23 @@ Like a bloodhound tracking a scent, **Trackhound follows the trail** your AI age
 ```
 .trackhound/
 └── runs/
-    └── 2026-05-08T10-22-31Z_fix-auth-bug/
-        ├── manifest.json       # Run metadata
+    └── 2026-05-08T10-22-31_AbC123/
+        ├── manifest.json       # Run metadata, summary, risk score
         ├── events.jsonl        # Time-ordered event stream
-        ├── terminal.cast       # Terminal transcript (asciicast v2)
-        ├── git-before.patch    # Git state before
-        ├── git-after.patch     # Git state after
-        ├── files/              # Snapshots of modified files
-        ├── network.json        # Domain/connection log
-        ├── packages.json       # Dependency changes
+        ├── output.log          # Captured stdout / stderr
+        ├── git-before.patch    # `git diff` before the run
+        ├── git-after.patch     # `git diff` after the run
         ├── report.md           # Human-readable summary
-        └── report.html         # Interactive HTML report
+        └── report.html         # HTML report
 ```
+
+Planned: `terminal.cast`, file snapshots, `network.json`, `packages.json`.
 
 ---
 
 ## Features
+
+*Design goals — see [Project status](#project-status) for what is implemented.*
 
 - 🔍 **Universal Agent Support** - Works with any agent via process wrapper
 - 📊 **Rich Reports** - Markdown, HTML, and terminal output
@@ -135,6 +160,8 @@ Like a bloodhound tracking a scent, **Trackhound follows the trail** your AI age
 ---
 
 ## Policy Configuration
+
+*Not enforced yet — the policy file format is still a draft.*
 
 Create `.trackhound/policy.yml` to set boundaries:
 
@@ -175,7 +202,7 @@ commands:
 ## Installation
 
 ```bash
-# From npm (coming soon)
+# From npm (requires Node.js 20.19 or newer)
 npm install -g trackhound
 
 # From source
@@ -194,10 +221,9 @@ npm link
 trackhound run -- <agent-command>    # Record a session
 trackhound report [run-id]             # Generate report
 trackhound list                        # List recorded runs
-trackhound replay <run-id>             # Replay session
-trackhound compare <run-a> <run-b>     # Compare runs
-trackhound tui                         # Interactive TUI
 ```
+
+`replay` and `compare` exist as placeholders and are not implemented yet.
 
 ---
 
@@ -209,33 +235,29 @@ trackhound run -- <command>
 
 # Examples:
 trackhound run -- codex
-trackhound run -- claude-code
-trackhound run -- openclaw coding-agent
+trackhound run -- claude
+trackhound run --agent openclaw -- openclaw coding-agent
 trackhound run -- npx opencode
 
 # View reports
 trackhound report              # Last run
-trackhound report --last       # Same
 trackhound report <run-id>     # Specific run
-trackhound report --html       # Open HTML report
+trackhound report --html       # Write the HTML report
+trackhound report --json       # Print the manifest
 
 # List runs
 trackhound list
 trackhound list --json
-
-# Replay a session
-trackhound replay <run-id>
-
-# Compare two runs
-trackhound compare <run-id-1> <run-id-2>
-
-# TUI viewer
-trackhound tui
 ```
+
+The agent's arguments are passed through unchanged and `trackhound run` exits
+with the agent's exit code, so it can be dropped into scripts and CI.
 
 ---
 
 ## Architecture
+
+*Target architecture; the PTY recorder, process monitor and network proxy are not wired in yet.*
 
 Trackhound uses a lightweight supervisor process that wraps your agent:
 
@@ -297,7 +319,7 @@ We welcome contributions! See [CONTRIBUTING.md](./CONTRIBUTING.md) for guideline
 
 ## License
 
-MIT © [Samuel Gorzalnik](https://github.com/gorzalniksamuel)
+[PolyForm Noncommercial 1.0.0](LICENSE) © [Samuel Gorzalnik](https://github.com/gorzalniksamuel) — free for noncommercial use.
 
 ---
 
