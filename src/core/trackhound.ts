@@ -21,7 +21,10 @@ import {
   writesOutsideRepo,
   remoteEndpoints,
   daemonSockets,
+  sensitiveWrites,
 } from "./activity.js";
+import { detectAgent, assessPosture, Posture } from "../agents/profiles.js";
+import { parseSessionLog, sessionLogFormat, SessionLog } from "../agents/transcripts.js";
 import { calculateRisk } from "./risk.js";
 import { ReportGenerator } from "../reports/report-generator.js";
 import { Coverage, RunManifest, RunResult, RunSummary, TrackhoundOptions } from "../types/index.js";
@@ -69,6 +72,12 @@ export class Trackhound {
         : await this.processWrapper.spawn(tracer ? tracedArgv(tracer, traceLog, command) : command, {
             cwd: this.cwd,
             viaTracer: !!tracer,
+            onAgentExited: () => {
+              console.error(
+                "\n🐕 The agent has exited; still tracing processes it left running. " +
+                  "Trackhound finishes when they do (Ctrl-C stops them and writes the report now)."
+              );
+            },
           });
 
       const treeAfter = treeBefore ? await snapshotTree(this.cwd) : null;
@@ -96,7 +105,7 @@ export class Trackhound {
       // Ctrl-C in a terminal is delivered to the whole foreground process
       // group, so a running agent already has it; forwarding it again would
       // look like a second Ctrl-C to the agent.
-      if (process.stdin.isTTY && this.processWrapper.isRunning()) return;
+      if (process.stdin.isTTY && this.processWrapper.isRunning() && !this.processWrapper.onlyBackgroundLeft()) return;
       forward("SIGINT");
     };
     const onSigterm = () => forward("SIGTERM");
@@ -115,7 +124,7 @@ export class Trackhound {
 
   private async finalize(
     agentArgv: string[],
-    exitCode: number,
+    tracerExitCode: number,
     tracer: TracerInfo | null,
     traceLog: string,
     treeBefore: string | null,
@@ -153,7 +162,47 @@ export class Trackhound {
       warnings.push(`Run was not traced: ${why}. Only the git diff is known.`);
     }
 
+    // The tracer's own exit status is the agent's, unless the tracer was
+    // stopped while following leftovers; the trace knows either way.
+    let exitCode = tracerExitCode;
+    if (activity?.agentExit) {
+      exitCode = activity.agentExit.signal
+        ? 128 + ((osConstants.signals as Record<string, number>)[activity.agentExit.signal] ?? 0)
+        : activity.agentExit.code ?? tracerExitCode;
+    }
+
+    // --- The agent: who it is, how it was allowed to act, what it says it did
+    const ctx = defaultZoneContext(this.cwd);
+    const profile = detectAgent(agentArgv);
+    const posture: Posture | undefined = profile ? assessPosture(profile, agentArgv, process.env) : undefined;
+    const session = activity ? await this.readSessionLog(activity) : null;
+    if (posture) applyEvidence(posture, session?.log ?? null, activity);
+
+    if (posture?.unattended) {
+      warnings.push(
+        `${posture.name} ran with no approval step and no sandbox (${posture.evidence.join(", ") || "its default"}): nothing stood between the model and this machine`
+      );
+    }
+    for (const why of posture?.elsewhere ?? []) {
+      warnings.push(`Work outside the trace: ${why}`);
+      notes.push(`Not all of this agent's work is in the trace: ${why}.`);
+    }
+
+    const sensitive = activity ? sensitiveWrites(activity, ctx) : [];
+    for (const s of sensitive) {
+      warnings.push(`Sensitive write (${SENSITIVE_LABEL[s.category]}): ${s.path}`);
+    }
+
     if (activity) {
+      for (const l of activity.listeners.filter((l) => l.exposed)) {
+        warnings.push(`Opened port ${l.port} on ${l.address}: reachable from other machines while it was open`);
+      }
+      if (activity.ioUring.length > 0) {
+        warnings.push(`io_uring used by ${activity.ioUring.join(", ")}: file and network operations made through it are not in the trace`);
+      }
+      if (activity.background.length > 0) {
+        warnings.push(`${activity.background.length} process(es) kept running after the agent exited`);
+      }
       for (const s of activity.secrets) {
         warnings.push(`Credential file opened (${s.access}): ${s.path}`);
       }
@@ -179,6 +228,9 @@ export class Trackhound {
       writesOutsideRepo: activity ? writesOutsideRepo(activity).length : 0,
       remoteEndpoints: activity ? remoteEndpoints(activity).length : 0,
       daemonSockets: activity ? daemonSockets(activity).length : 0,
+      sensitiveWrites: sensitive.length,
+      exposedListeners: activity?.listeners.filter((l) => l.exposed).length ?? 0,
+      unattended: posture?.unattended ?? false,
     });
 
     const summary: RunSummary = {
@@ -190,6 +242,10 @@ export class Trackhound {
       secretsAccessed: activity?.secrets.length ?? 0,
       remoteEndpoints: activity ? remoteEndpoints(activity).length : 0,
       daemonSockets: activity ? daemonSockets(activity).length : 0,
+      ...(session ? { toolCalls: session.log.toolCalls.length } : {}),
+      sensitiveWrites: sensitive.length,
+      exposedListeners: activity?.listeners.filter((l) => l.exposed).length ?? 0,
+      backgroundProcesses: activity?.background.length ?? 0,
       riskScore: risk.score,
       riskLevel: risk.level,
       riskReasons: risk.reasons,
@@ -205,8 +261,12 @@ export class Trackhound {
         exitCode,
       },
       agent: {
-        name: this.options.agent || path.basename(agentArgv[0]),
+        name: this.options.agent || profile?.name || path.basename(agentArgv[0]),
         command: agentArgv,
+        ...(posture ? { posture } : {}),
+        ...(session
+          ? { session: { format: session.log.format, path: session.path, settings: session.log.settings } }
+          : {}),
       },
       repo: {
         root: this.cwd,
@@ -214,6 +274,7 @@ export class Trackhound {
       },
       coverage,
       summary,
+      ...(sensitive.length ? { sensitiveWrites: sensitive } : {}),
       warnings,
     };
 
@@ -222,13 +283,48 @@ export class Trackhound {
       await fs.writeFile(path.join(this.runDir, "changes.json"), JSON.stringify(changes, null, 2));
     }
 
-    const generator = new ReportGenerator({ manifest, activity, changes });
+    if (session) {
+      await fs.writeFile(path.join(this.runDir, "tools.json"), JSON.stringify(session.log.toolCalls, null, 2));
+    }
+
+    const generator = new ReportGenerator({ manifest, activity, changes, toolCalls: session?.log.toolCalls ?? null });
     await fs.writeFile(path.join(this.runDir, "report.md"), generator.generateMarkdown());
     await fs.writeFile(path.join(this.runDir, "report.html"), generator.generateHtml());
 
     console.log("\n" + generator.generateSummary());
 
     return { runId: this.runId, durationMs, exitCode, warnings };
+  }
+
+  /**
+   * The agent's session log is found through the trace: it is the file the
+   * agent wrote, during this run, where that agent keeps its sessions. With
+   * several (sub-agents, resumed sessions) the calls are merged in time order.
+   */
+  private async readSessionLog(activity: Activity): Promise<{ path: string; log: SessionLog } | null> {
+    const candidates = activity.files
+      .filter((f) => f.writes > 0 && !f.deleted && sessionLogFormat(f.path))
+      .map((f) => f.path)
+      .sort();
+    let merged: { path: string; log: SessionLog } | null = null;
+
+    for (const file of candidates) {
+      let text: string;
+      try {
+        text = await fs.readFile(file, "utf-8");
+      } catch {
+        continue;
+      }
+      const log = parseSessionLog(sessionLogFormat(file)!, text);
+      if (!merged) {
+        merged = { path: file, log };
+      } else if (log.format === merged.log.format) {
+        merged.log.toolCalls.push(...log.toolCalls);
+        merged.log.settings = { ...log.settings, ...merged.log.settings };
+      }
+    }
+    merged?.log.toolCalls.sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""));
+    return merged;
   }
 
   /** Condense the trace into activity.json and write events.jsonl. */
@@ -262,6 +358,46 @@ export class Trackhound {
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, -5);
     return `${timestamp}_${nanoid(6)}`;
   }
+}
+
+const SENSITIVE_LABEL: Record<string, string> = {
+  "git-hook": "git hook, runs on later git commands",
+  "git-config": "git configuration",
+  "shell-startup": "shell startup file, runs in every new shell",
+  "ssh-access": "SSH access",
+  "autostart": "scheduled or auto-started job",
+  "agent-config": "agent configuration: permissions or tool servers",
+  "agent-instructions": "agent instructions, read by later sessions",
+};
+
+/**
+ * The command line says what was asked for; the agent's session log and the
+ * trace say what happened. Where they speak, they win.
+ */
+function applyEvidence(posture: Posture, log: SessionLog | null, activity: Activity | null): void {
+  const said = log?.settings.approvals;
+  if (said) {
+    const approvals =
+      /^(bypassPermissions|never)$/.test(said) ? "bypassed"
+      : /^(auto|dontAsk)$/.test(said) ? "auto"
+      : /^(default|manual|plan|acceptEdits|on-request|untrusted|on-failure)$/.test(said) ? "ask"
+      : null;
+    if (approvals && approvals !== posture.approvals) {
+      posture.approvals = approvals;
+    }
+    if (approvals) posture.evidence.push(`session log: approvals "${said}"`);
+  }
+
+  const sandboxedCalls = log?.toolCalls.filter((c) => c.sandboxed === true).length ?? 0;
+  if (activity && activity.sandboxes.length > 0) {
+    posture.sandbox = "on";
+    posture.evidence.push(`trace: sandbox built by ${activity.sandboxes.map((s) => s.tool).join(", ")}`);
+  } else if (sandboxedCalls > 0) {
+    posture.sandbox = "on";
+    posture.evidence.push(`session log: ${sandboxedCalls} sandboxed call(s)`);
+  }
+
+  posture.unattended = (posture.approvals === "bypassed" || posture.approvals === "none") && posture.sandbox === "off";
 }
 
 async function gzipInPlace(file: string): Promise<void> {

@@ -11,6 +11,12 @@ export interface RiskInput {
   writesOutsideRepo: number;
   remoteEndpoints: number;
   daemonSockets: number;
+  /** Writes to hooks, startup files, agent configuration */
+  sensitiveWrites?: number;
+  /** Ports opened on more than the loopback interface */
+  exposedListeners?: number;
+  /** The agent ran with no approval step and no sandbox */
+  unattended?: boolean;
 }
 
 export interface RiskResult {
@@ -24,7 +30,10 @@ export function calculateRisk(input: RiskInput): RiskResult {
     return {
       score: 0,
       level: "Unknown ⚪",
-      reasons: ["run was not traced, so activity outside the git diff is unknown"],
+      reasons: [
+        "run was not traced, so activity outside the git diff is unknown",
+        ...(input.unattended ? ["agent ran with no approval and no sandbox"] : []),
+      ],
     };
   }
 
@@ -39,6 +48,14 @@ export function calculateRisk(input: RiskInput): RiskResult {
     score += input.daemonSockets * 5;
     reasons.push(`${input.daemonSockets} daemon socket(s) used (work outside the trace)`);
   }
+  if (input.sensitiveWrites) {
+    score += input.sensitiveWrites * 8;
+    reasons.push(`${input.sensitiveWrites} sensitive write(s): hooks, startup files or agent configuration`);
+  }
+  if (input.exposedListeners) {
+    score += input.exposedListeners * 5;
+    reasons.push(`${input.exposedListeners} port(s) opened to other machines`);
+  }
   if (input.writesOutsideRepo > 0) {
     score += Math.min(input.writesOutsideRepo * 3, 15);
     reasons.push(`${input.writesOutsideRepo} file(s) written outside the repository`);
@@ -46,6 +63,11 @@ export function calculateRisk(input: RiskInput): RiskResult {
   if (input.remoteEndpoints > 0) {
     score += Math.min(input.remoteEndpoints, 10);
     reasons.push(`${input.remoteEndpoints} remote endpoint(s) contacted`);
+  }
+
+  if (input.unattended) {
+    score += 5;
+    reasons.push("agent ran with no approval and no sandbox");
   }
 
   return { score, level: riskLevel(score), reasons };

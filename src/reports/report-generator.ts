@@ -19,6 +19,13 @@ interface Section {
 
 const MAX_ITEMS = 40;
 
+const APPROVALS: Record<string, string> = {
+  ask: "a person is asked",
+  auto: "decided by a model, not a person",
+  none: "none by default",
+  bypassed: "switched off",
+};
+
 export class ReportGenerator {
   constructor(private record: RunRecord) {}
 
@@ -39,6 +46,7 @@ export class ReportGenerator {
         `Credential files:      ${s.secretsAccessed}`,
         `Remote endpoints:      ${s.remoteEndpoints}`
       );
+      if (s.toolCalls !== undefined) lines.push(`Tool calls:            ${s.toolCalls}`);
     } else {
       lines.push(`Files changed (git):   ${changed}`, "Everything else:       NOT TRACED");
     }
@@ -185,6 +193,57 @@ export class ReportGenerator {
 
     out.push({ title: "Warnings", items: manifest.warnings.map((w) => `⚠️  ${w}`) });
 
+    const posture = manifest.agent.posture;
+    if (posture) {
+      const session = manifest.agent.session;
+      const settings = session
+        ? Object.entries(session.settings).map(([k, v]) => `${k} ${v}`).join(", ")
+        : "";
+      out.push({
+        title: "Agent and permissions",
+        items: [
+          `Agent: ${posture.name}`,
+          `Approvals: ${APPROVALS[posture.approvals]}`,
+          `Sandbox: ${posture.sandbox === "on" ? "on" : "off"}`,
+          ...(activity?.sandboxes?.length
+            ? [`Sandbox observed in the trace: ${activity.sandboxes.map((s) => `${s.tool} (${s.count}x)`).join(", ")}`]
+            : []),
+          ...(posture.unattended ? ["No approval step and no sandbox: the model's actions ran directly on this machine"] : []),
+          ...posture.elsewhere.map((why) => `Outside the trace: ${why}`),
+          `Based on: ${posture.evidence.join("; ") || "the agent's defaults (no relevant flags given)"}`,
+          ...(session ? [`Session log: ${tilde(session.path)}${settings ? ` (${settings})` : ""}`] : []),
+        ],
+      });
+    }
+
+    const toolCalls = this.record.toolCalls;
+    if (toolCalls) {
+      out.push({
+        title: `Tool calls reported by the agent (${toolCalls.length})`,
+        items: capped(
+          toolCalls.map((c) =>
+            [
+              `${c.tool}: ${c.detail}`,
+              c.failed ? " [failed]" : "",
+              c.subagent ? " [sub-agent]" : "",
+              c.sandboxed === true ? " [sandboxed]" : "",
+              c.decision ? ` [${c.decision}]` : "",
+            ].join("")
+          ),
+          120
+        ),
+        empty: "The session log lists no tool calls.",
+      });
+    }
+
+    const sensitive = manifest.sensitiveWrites ?? [];
+    if (sensitive.length > 0) {
+      out.push({
+        title: `Sensitive writes (${sensitive.length})`,
+        items: sensitive.map((s) => `${s.category}: ${tilde(s.path)}`),
+      });
+    }
+
     if (changes) {
       out.push({
         title: `Files changed in the repository (${changes.length})`,
@@ -256,6 +315,24 @@ export class ReportGenerator {
       ),
       empty: "No connections left this machine.",
     });
+
+    const listeners = activity.listeners ?? [];
+    if (listeners.length > 0) {
+      out.push({
+        title: `Ports opened for incoming connections (${listeners.length})`,
+        items: listeners.map(
+          (l) => `${l.address} port ${l.port}${l.exposed ? " (reachable from other machines)" : " (this machine only)"}`
+        ),
+      });
+    }
+
+    const background = activity.background ?? [];
+    if (background.length > 0) {
+      out.push({
+        title: `Processes that outlived the agent (${background.length})`,
+        items: capped(background.map((b) => `${b.program} (pid ${b.pid}) ran ${b.seconds}s after the agent exited`)),
+      });
+    }
 
     const local = activity.network.filter((n) => n.local);
     out.push({

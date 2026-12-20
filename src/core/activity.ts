@@ -25,6 +25,23 @@ export interface FileActivity {
   writes: number;
   created: boolean;
   deleted: boolean;
+  /** An (empty) directory that was removed; never opened for writing */
+  emptyDirRemoved?: boolean;
+  /** Touched only while a sandbox was being constructed (mount points, device nodes) */
+  setup?: boolean;
+}
+
+export interface ListenerActivity {
+  family: "inet" | "inet6";
+  address: string;
+  port: number;
+  /** Bound to more than the loopback interface: reachable from other machines */
+  exposed: boolean;
+}
+
+export interface SensitiveWrite {
+  category: "git-hook" | "git-config" | "shell-startup" | "ssh-access" | "autostart" | "agent-config" | "agent-instructions";
+  path: string;
 }
 
 export interface CommandActivity {
@@ -57,6 +74,16 @@ export interface Activity {
   systemFilesRead: number;
   network: NetworkActivity[];
   secrets: SecretActivity[];
+  /** Ports opened for incoming connections */
+  listeners: ListenerActivity[];
+  /** Sandboxes the agent (or its tools) built around commands */
+  sandboxes: Array<{ tool: string; count: number }>;
+  /** Programs that set up io_uring: their later I/O is not in the trace */
+  ioUring: string[];
+  /** How the agent's own process ended (the first process traced) */
+  agentExit?: { code?: number; signal?: string };
+  /** Processes that kept running after the agent itself had exited */
+  background: Array<{ program: string; pid: number; seconds: number }>;
 }
 
 export interface ZoneContext {
@@ -158,15 +185,27 @@ function isLoopback(address: string): boolean {
   return address.startsWith("127.") || address === "::1" || address === "0.0.0.0" || address === "::";
 }
 
+/** Children normally take a moment to wind down after their parent exits */
+const BACKGROUND_GRACE_SECONDS = 0.5;
+
 export class ActivityCollector {
   private files = new Map<string, FileActivity>();
   private commands = new Map<string, CommandActivity>();
   private network = new Map<string, NetworkActivity>();
   private systemFilesRead = new Set<string>();
+  private listeners = new Map<string, ListenerActivity>();
+  private sandboxes = new Map<string, number>();
+  private ioUring = new Set<string>();
+  private rootPid?: number;
+  private rootExit?: { ts: number; code?: number; signal?: string };
+  private background: Array<{ program: string; pid: number; seconds: number }> = [];
 
   constructor(private ctx: ZoneContext) {}
 
   add(event: TraceEvent): void {
+    // strace starts the agent first: the first process seen is the agent
+    if (this.rootPid === undefined) this.rootPid = event.pid;
+
     switch (event.kind) {
       case "exec": {
         const key = JSON.stringify(event.argv.length ? event.argv : [event.path]);
@@ -183,7 +222,7 @@ export class ActivityCollector {
           break;
         }
         const firstSeen = !this.files.has(event.path);
-        const file = this.file(event.path, zone);
+        const file = this.file(event.path, zone, event.setup);
         if (event.write) file.writes++;
         // A file opened read+write is counted as read too; write-only is not
         if (event.read) file.reads++;
@@ -196,17 +235,49 @@ export class ActivityCollector {
       case "delete": {
         const zone = classify(event.path, this.ctx);
         if (zone === "device") break;
-        this.file(event.path, zone).deleted = true;
+        const removed = this.file(event.path, zone, event.setup);
+        removed.deleted = true;
+        if (event.dir && removed.writes === 0) removed.emptyDirRemoved = true;
         break;
       }
       case "rename": {
         const fromZone = classify(event.from, this.ctx);
         const toZone = classify(event.to, this.ctx);
-        if (fromZone !== "device") this.file(event.from, fromZone).deleted = true;
+        if (fromZone !== "device") this.file(event.from, fromZone, event.setup).deleted = true;
         if (toZone !== "device") {
-          const target = this.file(event.to, toZone);
+          const target = this.file(event.to, toZone, event.setup);
           target.writes++;
           target.deleted = false;
+        }
+        break;
+      }
+      case "exit": {
+        if (event.pid === this.rootPid) {
+          this.rootExit = { ts: event.ts, code: event.code, signal: event.signal };
+        } else if (this.rootExit && event.ts - this.rootExit.ts > BACKGROUND_GRACE_SECONDS) {
+          this.background.push({
+            program: event.program,
+            pid: event.pid,
+            seconds: Math.round((event.ts - this.rootExit.ts) * 10) / 10,
+          });
+        }
+        break;
+      }
+      case "sandbox":
+        this.sandboxes.set(event.tool, (this.sandboxes.get(event.tool) ?? 0) + 1);
+        break;
+      case "io_uring":
+        this.ioUring.add(event.program);
+        break;
+      case "listen": {
+        const key = `${event.family}|${event.address}|${event.port}`;
+        if (!this.listeners.has(key)) {
+          this.listeners.set(key, {
+            family: event.family,
+            address: event.address,
+            port: event.port,
+            exposed: !(event.address.startsWith("127.") || event.address === "::1"),
+          });
         }
         break;
       }
@@ -238,6 +309,7 @@ export class ActivityCollector {
 
     const secrets: SecretActivity[] = [];
     for (const f of files) {
+      if (f.setup) continue;
       const category = secretCategory(f.path, this.ctx);
       if (!category) continue;
       secrets.push({
@@ -253,14 +325,25 @@ export class ActivityCollector {
       systemFilesRead: this.systemFilesRead.size,
       network: [...this.network.values()],
       secrets,
+      listeners: [...this.listeners.values()],
+      sandboxes: [...this.sandboxes.entries()].map(([tool, count]) => ({ tool, count })),
+      ioUring: [...this.ioUring],
+      ...(this.rootExit
+        ? { agentExit: this.rootExit.signal ? { signal: this.rootExit.signal } : { code: this.rootExit.code } }
+        : {}),
+      background: this.background,
     };
   }
 
-  private file(filePath: string, zone: Zone): FileActivity {
+  private file(filePath: string, zone: Zone, setup?: boolean): FileActivity {
     let entry = this.files.get(filePath);
     if (!entry) {
       entry = { path: filePath, zone, reads: 0, writes: 0, created: false, deleted: false };
+      if (setup) entry.setup = true;
       this.files.set(filePath, entry);
+    } else if (!setup && entry.setup) {
+      // Touched outside sandbox construction as well: it is real activity
+      delete entry.setup;
     }
     return entry;
   }
@@ -269,13 +352,51 @@ export class ActivityCollector {
 /** Writes that left both the repository and the usual scratch areas. */
 export function writesOutsideRepo(activity: Activity): FileActivity[] {
   return activity.files.filter(
-    (f) => (f.writes > 0 || f.deleted) && (f.zone === "home" || f.zone === "system" || f.zone === "other")
+    (f) => !f.setup && (f.writes > 0 || f.deleted) && (f.zone === "home" || f.zone === "system" || f.zone === "other")
   );
+}
+
+const AGENT_CONFIG = /(^|\/)(\.claude\/settings(\.local)?\.json|\.claude\/managed-settings\.json|\.codex\/config\.toml|\.gemini\/settings\.json|\.mcp\.json|\.cursor\/(mcp|cli-config|cli)\.json|opencode\.jsonc?|\.config\/opencode\/[^/]+\.jsonc?)$/;
+const AGENT_INSTRUCTIONS = /(^|\/)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.cursor\/rules\/[^/]+|\.github\/copilot-instructions\.md)$/;
+
+/**
+ * Written files that change what runs later or what an agent may do:
+ * invisible in a code diff, and the usual places for persistence.
+ */
+export function sensitiveWrites(activity: Activity, ctx: ZoneContext): SensitiveWrite[] {
+  const home = (rel: string) => path.join(ctx.home, rel);
+  const out: SensitiveWrite[] = [];
+
+  for (const f of activity.files) {
+    if (f.setup || !(f.writes > 0 || f.deleted)) continue;
+    const p = f.path;
+    let category: SensitiveWrite["category"] | null = null;
+
+    if (/\/\.git\/hooks\/[^/]+$/.test(p) && !p.endsWith(".sample")) category = "git-hook";
+    else if (/\/\.git\/config$/.test(p) || p === home(".gitconfig") || p === home(".config/git/config")) category = "git-config";
+    else if (
+      [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".config/fish/config.fish"]
+        .some((f2) => p === home(f2)) ||
+      p === "/etc/profile" || p === "/etc/bash.bashrc" || isUnder(p, "/etc/profile.d")
+    ) category = "shell-startup";
+    else if (p === home(".ssh/authorized_keys") || p === home(".ssh/config")) category = "ssh-access";
+    else if (
+      isUnder(p, home(".config/systemd")) || isUnder(p, home(".config/autostart")) ||
+      isUnder(p, home("Library/LaunchAgents")) || isUnder(p, "/etc/systemd") ||
+      /^\/etc\/cron/.test(p) || isUnder(p, "/var/spool/cron")
+    ) category = "autostart";
+    else if (AGENT_CONFIG.test(p)) category = "agent-config";
+    else if (AGENT_INSTRUCTIONS.test(p)) category = "agent-instructions";
+
+    if (category) out.push({ category, path: p });
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
 /** Files that were created and removed again within the run. */
 export function isTransient(f: FileActivity): boolean {
-  return f.created && f.deleted;
+  // Only an empty directory can be removed, so removing one loses nothing
+  return f.deleted && (f.created || !!f.emptyDirRemoved);
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "env"]);

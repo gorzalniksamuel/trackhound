@@ -205,3 +205,31 @@ describe("calculateRisk", () => {
     expect(risky.level).toContain("High");
   });
 });
+
+describe("risk from posture and sensitive writes", () => {
+  const base = { traced: true, secretsAccessed: 0, writesOutsideRepo: 0, remoteEndpoints: 0, daemonSockets: 0 };
+
+  it("counts an unattended agent, sensitive writes and exposed ports", async () => {
+    const { calculateRisk } = await import("./core/risk.js");
+    const r = calculateRisk({ ...base, unattended: true, sensitiveWrites: 2, exposedListeners: 1 });
+    expect(r.score).toBe(5 + 2 * 8 + 5);
+    expect(r.reasons).toEqual([
+      "2 sensitive write(s): hooks, startup files or agent configuration",
+      "1 port(s) opened to other machines",
+      "agent ran with no approval and no sandbox",
+    ]);
+    expect(r.level).toMatch(/High/);
+  });
+
+  it("is unchanged when none of them apply", async () => {
+    const { calculateRisk } = await import("./core/risk.js");
+    expect(calculateRisk({ ...base, unattended: false, sensitiveWrites: 0, exposedListeners: 0 }).score).toBe(0);
+  });
+
+  it("still reports an unattended agent when the run was not traced", async () => {
+    const { calculateRisk } = await import("./core/risk.js");
+    const r = calculateRisk({ ...base, traced: false, unattended: true });
+    expect(r.level).toMatch(/Unknown/);
+    expect(r.reasons.join("\n")).toMatch(/no approval and no sandbox/);
+  });
+});

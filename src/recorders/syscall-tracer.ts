@@ -17,7 +17,10 @@ export const TRACED_SYSCALLS = [
   "open", "openat", "openat2", "creat", "truncate",
   "unlink", "unlinkat", "rmdir",
   "rename", "renameat", "renameat2",
-  "connect",
+  "connect", "bind",
+  "symlink", "symlinkat", "link", "linkat",
+  // Sandbox construction (namespaces, new root) and tracing blind spots
+  "unshare", "mount", "pivot_root", "chroot", "io_uring_setup",
   // Process creation: needed to know which threads share file descriptors,
   // so `/proc/self/fd/N/...` paths can be resolved to real files.
   "clone", "clone3", "fork", "vfork",
@@ -27,6 +30,8 @@ export interface TracerInfo {
   bin: string;
   version: string;
   seccompBpf: boolean;
+  /** strace can take its tracees down with it when it is killed */
+  killOnExit: boolean;
 }
 
 /**
@@ -46,7 +51,13 @@ export function detectTracer(): TracerInfo | null {
       ["-f", "-qq", ...(seccompBpf ? ["--seccomp-bpf"] : []), "-e", "trace=execve", "-o", "/dev/null", "true"],
       { stdio: "ignore" }
     );
-    if (probe.status === 0) return { bin: "strace", version: versionText, seccompBpf };
+    if (probe.status === 0) {
+      const killOnExit = spawnSync(
+        "strace", ["--kill-on-exit", "-qq", "-e", "trace=execve", "-o", "/dev/null", "true"],
+        { stdio: "ignore", timeout: 5000 }
+      ).status === 0;
+      return { bin: "strace", version: versionText, seccompBpf, killOnExit };
+    }
   }
   return null;
 }
@@ -56,13 +67,14 @@ export function tracedArgv(tracer: TracerInfo, logPath: string, argv: string[]):
   return [
     tracer.bin,
     "-f",            // follow every child process and thread
-    "-qq",           // no attach/exit chatter
+    "--quiet=attach,personality", // keep the "+++ exited" lines: they say when the agent itself ended
     "-y",            // print the path behind file descriptors
     "-ttt",          // absolute timestamps
     "-s", "4096",    // do not truncate arguments
     // Only stop the process on the syscalls we trace; everything else runs
     // at full speed.
     ...(tracer.seccompBpf ? ["--seccomp-bpf"] : []),
+    ...(tracer.killOnExit ? ["--kill-on-exit"] : []),
     "-e", "signal=none",
     "-e", `trace=${TRACED_SYSCALLS.map((s) => `?${s}`).join(",")}`,
     "-o", logPath,
@@ -83,11 +95,23 @@ export interface RawSyscall {
   ret: string;
 }
 
+/**
+ * `setup: true` marks file activity of a process that is building a sandbox
+ * (new namespaces / root) and has not yet started the sandboxed program.
+ */
 export type TraceEvent =
   | { kind: "exec"; ts: number; pid: number; path: string; argv: string[] }
-  | { kind: "open"; ts: number; pid: number; path: string; read: boolean; write: boolean; create: boolean }
-  | { kind: "delete"; ts: number; pid: number; path: string }
-  | { kind: "rename"; ts: number; pid: number; from: string; to: string }
+  | { kind: "open"; ts: number; pid: number; path: string; read: boolean; write: boolean; create: boolean; setup?: true }
+  | { kind: "delete"; ts: number; pid: number; path: string; setup?: true; dir?: true }
+  | { kind: "rename"; ts: number; pid: number; from: string; to: string; setup?: true }
+  /** A process started building a sandbox; `tool` is the program doing it */
+  | { kind: "sandbox"; ts: number; pid: number; tool: string }
+  /** A socket was bound to a port: something can connect to this machine */
+  | { kind: "listen"; ts: number; pid: number; family: "inet" | "inet6"; address: string; port: number }
+  /** io_uring was set up: this program's later I/O may bypass the trace */
+  | { kind: "io_uring"; ts: number; pid: number; program: string }
+  /** A process (not a thread) ended */
+  | { kind: "exit"; ts: number; pid: number; program: string; code?: number; signal?: string }
   | {
       kind: "connect";
       ts: number;
@@ -113,6 +137,12 @@ export class LineAssembler {
     const ts = Number(head[2]);
     let text = head[3];
 
+    // How a process ended: "+++ exited with 7 +++" / "+++ killed by SIGTERM +++"
+    const ended = /^\+\+\+ (?:exited with (\d+)|killed by (\w+)).*\+\+\+$/.exec(text);
+    if (ended) {
+      this.pending.delete(pid);
+      return { pid, ts, name: "+++", args: ended[1] ?? ended[2], ret: ended[1] ? "exited" : "killed" };
+    }
     if (text.startsWith("+++") || text.startsWith("---")) return null;
 
     const resumed = /^<\.\.\. \S+ resumed>(.*)$/.exec(text);
@@ -241,13 +271,31 @@ export class TraceInterpreter {
   /** last path seen for each fd number anywhere: fallback when the owning
    *  process is not known yet */
   private lastPathForFd = new Map<number, string>();
+  /** process id -> name of the program it is running */
+  private programOf = new Map<number, string>();
+  /** processes currently building a sandbox */
+  private inSetup = new Set<number>();
 
   constructor(private rootCwd: string) {}
 
+  /** Public entry point: interprets one call and tags sandbox-setup activity. */
   interpret(call: RawSyscall): TraceEvent | null {
+    const event = this.interpretCall(call);
+    if (
+      event &&
+      (event.kind === "open" || event.kind === "delete" || event.kind === "rename") &&
+      this.inSetup.has(this.processOf.get(call.pid) ?? call.pid)
+    ) {
+      event.setup = true;
+    }
+    return event;
+  }
+
+  private interpretCall(call: RawSyscall): TraceEvent | null {
     const a = splitArgs(call.args);
     const { pid, ts } = call;
     const ok = call.ret === "0" || /^\d+/.test(call.ret);
+    const proc = this.processOf.get(pid) ?? pid;
 
     // Remember what every returned file descriptor points at
     const opened = /^(\d+)<(.*)>$/.exec(call.ret);
@@ -255,6 +303,14 @@ export class TraceInterpreter {
       const fdPath = unescapeC(opened[2]);
       this.fdTable(pid).set(Number(opened[1]), fdPath);
       this.lastPathForFd.set(Number(opened[1]), fdPath);
+    }
+
+    if (call.name === "+++") {
+      if (proc !== pid) return null; // a thread ending, not the process
+      const program = this.programOf.get(pid) ?? "unknown";
+      return call.ret === "exited"
+        ? { kind: "exit", ts, pid, program, code: Number(call.args) }
+        : { kind: "exit", ts, pid, program, signal: call.args };
     }
 
     switch (call.name) {
@@ -274,10 +330,59 @@ export class TraceInterpreter {
             this.fdTables.delete(child);
           }
         } else {
-          // A new process starts with a copy of its parent's descriptors
+          // A new process starts with a copy of its parent's descriptors,
+          // runs the same program, and continues any sandbox setup.
           this.fdTables.set(child, new Map([...this.fdTable(parent), ...(early ?? [])]));
+          const program = this.programOf.get(parent);
+          if (program && !this.programOf.has(child)) this.programOf.set(child, program);
+          if (this.inSetup.has(parent)) this.inSetup.add(child);
         }
         return null;
+      }
+
+      case "unshare":
+      case "mount":
+      case "pivot_root":
+      case "chroot": {
+        if (!ok) return null;
+        if (call.name === "unshare" && !/CLONE_NEW(NS|USER)/.test(call.args)) return null;
+        if (this.inSetup.has(proc)) return null;
+        this.inSetup.add(proc);
+        return { kind: "sandbox", ts, pid, tool: this.programOf.get(proc) ?? "unknown" };
+      }
+
+      case "io_uring_setup":
+        if (!ok) return null;
+        return { kind: "io_uring", ts, pid, program: this.programOf.get(proc) ?? "unknown" };
+
+      case "bind": {
+        if (!ok) return null;
+        const addr = a[1] ?? "";
+        const v6 = addr.includes("AF_INET6");
+        if (!v6 && !addr.includes("AF_INET")) return null;
+        const ip = v6 ? /inet_pton\(AF_INET6, "([^"]+)"/.exec(addr) : /inet_addr\("([^"]+)"\)/.exec(addr);
+        const port = /sin6?_port=htons\((\d+)\)/.exec(addr);
+        if (!ip || !port || port[1] === "0") return null; // port 0: outgoing socket
+        return { kind: "listen", ts, pid, family: v6 ? "inet6" : "inet", address: ip[1], port: Number(port[1]) };
+      }
+
+      case "symlink":
+      case "symlinkat":
+      case "link":
+      case "linkat": {
+        if (!ok) return null;
+        // The new name is the last path argument; its directory precedes it
+        const [nameIndex, dirIndex] =
+          call.name === "symlink" || call.name === "link" ? [1, -1]
+          : call.name === "symlinkat" ? [2, 1]
+          : [3, 2];
+        const name = stringArg(a[nameIndex]);
+        if (name === null) return null;
+        return {
+          kind: "open", ts, pid,
+          path: this.resolve(pid, name, dirIndex >= 0 ? a[dirIndex] : undefined),
+          read: false, write: true, create: true,
+        };
       }
 
       case "execve":
@@ -286,10 +391,14 @@ export class TraceInterpreter {
         const at = call.name === "execveat" ? 1 : 0;
         const file = stringArg(a[at]);
         if (file === null) return null;
+        const argv = stringArray(a[at + 1]);
+        // A new program: whatever sandbox was being built is now entered
+        this.programOf.set(proc, path.basename(argv[0] || file));
+        this.inSetup.delete(proc);
         return {
           kind: "exec", ts, pid,
           path: this.resolve(pid, file, at ? a[0] : undefined),
-          argv: stringArray(a[at + 1]),
+          argv,
         };
       }
 
@@ -326,7 +435,12 @@ export class TraceInterpreter {
         const at = call.name === "unlinkat" ? 1 : 0;
         const file = stringArg(a[at]);
         if (file === null) return null;
-        return { kind: "delete", ts, pid, path: this.resolve(pid, file, at ? a[0] : undefined) };
+        const dir = call.name === "rmdir" || (call.name === "unlinkat" && /AT_REMOVEDIR/.test(a[2] ?? ""));
+        return {
+          kind: "delete", ts, pid,
+          path: this.resolve(pid, file, at ? a[0] : undefined),
+          ...(dir ? { dir: true as const } : {}),
+        };
       }
 
       case "rename":

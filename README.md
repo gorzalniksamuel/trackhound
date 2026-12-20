@@ -121,12 +121,53 @@ What no wrapper on your machine can see, and the report says so:
 
 - **Remote actions** — after `ssh` or a cloud API call, you see the connection, not what happened on the other side.
 - **Encrypted content** — you see where traffic went, not what was sent.
-- **Daemons** — work handed to an already-running service (for example Docker through its socket) happens outside the traced tree. Trackhound flags the socket.
+- **Daemons** — work handed to an already-running service (for example Docker through its socket, or an agent's own background service) happens outside the traced tree. Trackhound flags the socket, and warns for agents known to work this way.
 - **Provider-side tools** — a web search the model runs on the vendor's servers never touches your machine.
-- **io_uring** — file and network operations submitted through io_uring are not syscalls and are not traced.
+- **io_uring** — file and network operations submitted through io_uring are not syscalls and are not traced. Trackhound names the programs that set it up.
+
+Beyond the plain record, the report calls out what a reviewer would want to
+see first: writes to git hooks, shell startup files, SSH access, scheduled
+jobs and the agent's own permission or instruction files; ports opened to
+other machines; and processes still running after the agent exited (they stay
+traced until they end, or until you press Ctrl-C, which stops them).
 
 Other limits of tracing with `strace`: setuid programs such as `sudo` lose their
 privileges while traced, and a traced program cannot itself be debugged.
+
+---
+
+## Agents
+
+Tracing works on any command. For the agents below Trackhound also reads the
+command line and environment for the approval and sandbox settings, and warns
+when an agent runs with **no approval step and no sandbox**, or does its work
+somewhere the trace cannot reach.
+
+| Agent | Out of the box | Trackhound warns when | Work that leaves the trace |
+| --- | --- | --- | --- |
+| Claude Code (`claude`) | asks, no sandbox | `--dangerously-skip-permissions`, `--permission-mode bypassPermissions` | `--bg` (separate supervisor), `--cloud` |
+| Codex CLI (`codex`) | asks, sandboxed (bubblewrap) | `--dangerously-bypass-approvals-and-sandbox`, `-s danger-full-access` with `-a never` | `--cloud`, `--remote` |
+| Gemini CLI (`gemini`) | asks, no sandbox | `--yolo`, `--approval-mode yolo` without a sandbox | container sandbox (`--sandbox`, `GEMINI_SANDBOX`) |
+| OpenCode (`opencode`) | no approval, no sandbox | always | shared background service unless `--standalone`; `--server` |
+| GitHub Copilot CLI (`copilot`) | asks, no sandbox | `--allow-all`, `--yolo`, `COPILOT_ALLOW_ALL` | `--connect` (cloud sessions) |
+| Aider (`aider`) | asks, no sandbox | `--yes-always`, `AIDER_YES_ALWAYS` | none |
+| Amp (`amp`) | no approval, no sandbox | always | `--executor orb` / `runner:…`, `-ox` |
+| Goose (`goose`) | no approval, no sandbox | unless `GOOSE_MODE=approve` | servers started beforehand |
+| Grok Build / Cursor CLI (`grok`, `cursor-agent`) | asks, no sandbox | `--always-approve`, `--yolo`, `--force` | cloud agents |
+| Qwen Code, Factory Droid, Crush, Cline CLI | asks, no sandbox | their `--yolo` / skip-permissions flags | Qwen's container sandbox |
+
+Claude Code and Codex are tested against the real programs (Claude Code 2.1,
+Codex CLI 0.179). The other rows come from the vendors' documentation as of
+December 2026 and are exercised only with stand-in scripts; treat them as a
+starting point and please report differences.
+
+**Session logs.** Claude Code and Codex keep their own log of each session.
+Trackhound finds it through the trace (the file the agent wrote during the
+run), lists the tool calls the agent reports, with Claude Code's permission
+decision for each, and takes the permission mode and sandbox that were really
+in force from it instead of from the command line. A sandbox the agent builds
+(bubblewrap, user namespaces) is recognised in the trace, and tracing
+continues inside it.
 
 ---
 
@@ -137,7 +178,8 @@ privileges while traced, and a traced program cannot itself be debugged.
 └── runs/
     └── 2026-12-20T01-25-55_bTpMEr/
         ├── manifest.json     # Run metadata, coverage, summary, risk, warnings
-        ├── activity.json     # Condensed: commands, files, network, credentials
+        ├── activity.json     # Condensed: commands, files, network, credentials, listening ports, sandboxes
+        ├── tools.json        # Tool calls from the agent's own session log (Claude Code, Codex)
         ├── events.jsonl      # Time-ordered events (system-file reads omitted)
         ├── trace.log.gz      # The complete, unfiltered syscall trace
         ├── changes.json      # Files changed in the repository (git)

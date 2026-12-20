@@ -148,6 +148,7 @@ async function loadRun(runId: string): Promise<RunRecord | null> {
     manifest,
     activity: await readJson(path.join(dir, "activity.json")),
     changes: await readJson(path.join(dir, "changes.json")),
+    toolCalls: await readJson(path.join(dir, "tools.json")),
   };
 }
 

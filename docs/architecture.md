@@ -49,6 +49,20 @@ report lists this under "Coverage".
 Tracing needs Linux and `strace`. Elsewhere the run is recorded with the git
 snapshot only and marked as not traced.
 
+## Agents (`src/agents/`)
+
+`profiles.ts` is one table of what each agent's command line means for
+approvals, sandboxing and where the work runs, read by one function
+(`assessPosture`). `transcripts.ts` recognises an agent's session log among
+the files written during the run and parses its tool calls and settings.
+Evidence is ranked: the trace (a sandbox was built) and the session log (the
+permission mode in force) override what the command line asked for.
+
+When the agent exits but processes it started are still running, the tracer
+keeps following them. The run ends when they do; an interrupt at that point
+stops the tracer, which takes those processes with it (`--kill-on-exit`), and
+the agent's own exit code is taken from the trace.
+
 ## Planned
 
 - A logging proxy for hostnames.

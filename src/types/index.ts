@@ -2,10 +2,12 @@
  * Trackhound Types
  */
 
-import type { Activity } from "../core/activity.js";
+import type { Activity, SensitiveWrite } from "../core/activity.js";
+import type { Posture } from "../agents/profiles.js";
+import type { SessionLogFormat, SessionSettings, ToolCall } from "../agents/transcripts.js";
 import type { FileChange } from "../recorders/git-tree.js";
 
-export type { Activity, FileChange };
+export type { Activity, FileChange, Posture, SensitiveWrite, ToolCall };
 
 export interface TrackhoundOptions {
   name?: string;
@@ -47,6 +49,11 @@ export interface RunSummary {
   secretsAccessed: number;
   remoteEndpoints: number;
   daemonSockets: number;
+  /** Tool calls listed in the agent's own session log; absent when no log was found */
+  toolCalls?: number;
+  sensitiveWrites?: number;
+  exposedListeners?: number;
+  backgroundProcesses?: number;
   riskScore: number;
   riskLevel: string;
   riskReasons: string[];
@@ -64,6 +71,10 @@ export interface RunManifest {
   agent: {
     name: string;
     command: string[];
+    /** Approval and sandbox settings; present for agents Trackhound knows */
+    posture?: Posture;
+    /** The agent's own session log, when it wrote one during the run */
+    session?: { format: SessionLogFormat; path: string; settings: SessionSettings };
   };
   repo: {
     root: string;
@@ -71,6 +82,7 @@ export interface RunManifest {
   };
   coverage: Coverage;
   summary: RunSummary;
+  sensitiveWrites?: SensitiveWrite[];
   warnings: string[];
 }
 
@@ -79,4 +91,5 @@ export interface RunRecord {
   manifest: RunManifest;
   activity: Activity | null;
   changes: FileChange[] | null;
+  toolCalls?: ToolCall[] | null;
 }
