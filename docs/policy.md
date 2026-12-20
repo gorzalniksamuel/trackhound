@@ -1,5 +1,8 @@
 # Policy Configuration
 
+> **Status: design draft, not implemented.** Trackhound 0.3 records and reports;
+> it does not block. Enforcement is planned together with the sandbox mode.
+
 Trackhound policies let you define rules for what agents can do.
 
 ## Policy File

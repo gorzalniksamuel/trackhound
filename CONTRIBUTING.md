@@ -30,23 +30,14 @@ trackhound/
 │   ├── cli.ts              # CLI entry point
 │   ├── core/               # Core tracking logic
 │   │   ├── trackhound.ts     # Main orchestrator
-│   │   ├── trace-writer.ts # Event persistence
-│   │   └── run-store.ts    # Run metadata storage
+│   │   ├── activity.ts       # Events -> files, commands, endpoints, credentials
+│   │   └── risk.ts           # Risk score
 │   ├── recorders/          # Monitoring components
-│   │   ├── pty-recorder.ts      # Terminal recording
-│   │   ├── filesystem-monitor.ts # File watcher
-│   │   ├── git-snapshotter.ts    # Git state capture
-│   │   ├── process-monitor.ts    # Process tracking
-│   │   ├── network-monitor.ts    # Network observer
-│   │   └── secret-detector.ts    # Secret detection
-│   ├── policies/           # Policy engine
-│   │   └── policy-engine.ts
+│   │   ├── syscall-tracer.ts    # strace wrapper and log parser
+│   │   ├── git-tree.ts          # Before/after working-tree snapshots
+│   │   └── process-wrapper.ts   # Runs the agent, forwards signals
 │   ├── reports/            # Report generation
 │   │   └── report-generator.ts
-│   ├── adapters/           # Agent-specific adapters
-│   │   ├── codex.ts
-│   │   ├── claude-code.ts
-│   │   └── openclaw.ts
 │   └── types/              # Type definitions
 │       └── index.ts
 ├── docs/                   # Documentation

@@ -1,71 +1,42 @@
 /**
  * Trackhound Core
- * Main orchestrator for tracking agent sessions
+ * Orchestrates one recorded run of an agent.
  */
 
-import { EventEmitter } from "events";
+import { createReadStream, createWriteStream } from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
-import { nanoid } from "nanoid";
 import { constants as osConstants } from "os";
+import { pipeline } from "stream/promises";
+import { createGzip } from "zlib";
+import { nanoid } from "nanoid";
 import { ProcessWrapper } from "../recorders/process-wrapper.js";
-import { FilesystemMonitor } from "../recorders/filesystem-monitor.js";
-import { SecretDetector } from "../recorders/secret-detector.js";
-import { PassiveNetworkMonitor } from "../recorders/network-proxy.js";
-import { PolicyEngine } from "../policies/policy-engine.js";
-import { TraceWriter } from "./trace-writer.js";
-import { OpenClawAdapter } from "../adapters/openclaw.js";
+import { detectTracer, tracedArgv, readTrace, TracerInfo } from "../recorders/syscall-tracer.js";
+import { snapshotTree, diffTrees, gitInfo, FileChange } from "../recorders/git-tree.js";
+import {
+  Activity,
+  ActivityCollector,
+  classify,
+  defaultZoneContext,
+  writesOutsideRepo,
+  remoteEndpoints,
+  daemonSockets,
+} from "./activity.js";
 import { calculateRisk } from "./risk.js";
-import { RunManifest, TrackhoundOptions, RunResult, AgentEvent, FileEvent } from "../types/index.js";
+import { ReportGenerator } from "../reports/report-generator.js";
+import { Coverage, RunManifest, RunResult, RunSummary, TrackhoundOptions } from "../types/index.js";
 
-export interface TrackhoundConfig extends TrackhoundOptions {
-  workspacePath: string;
-  runId: string;
-  startTime: Date;
-}
-
-export class Trackhound extends EventEmitter {
-  private config: TrackhoundConfig;
-  private processWrapper: ProcessWrapper;
-  private filesystemMonitor: FilesystemMonitor;
-  private networkMonitor: PassiveNetworkMonitor;
-  private secretDetector: SecretDetector;
-  private policyEngine: PolicyEngine;
-  private traceWriter: TraceWriter;
-  private events: AgentEvent[] = [];
-  private openclawAdapter?: OpenClawAdapter;
-  private warnings: string[] = [];
-  private commands: Array<{ ts: string; command: string }> = [];
-  private agentArgv: string[] = [];
+export class Trackhound {
+  private readonly runId: string;
+  private readonly runDir: string;
+  private readonly cwd = process.cwd();
+  private readonly startTime = new Date();
+  private readonly processWrapper = new ProcessWrapper();
   private pendingSignal?: NodeJS.Signals;
-  private filesModified = 0;
-  private secretsAccessed = 0;
-  private networkConnections = 0;
 
-  constructor(options: TrackhoundOptions) {
-    super();
-    
-    const runId = this.generateRunId();
-    const workspacePath = path.join(process.cwd(), ".trackhound", "runs", runId);
-    
-    this.config = {
-      ...options,
-      runId,
-      workspacePath,
-      startTime: new Date(),
-    };
-
-    this.traceWriter = new TraceWriter(workspacePath);
-    this.processWrapper = new ProcessWrapper(workspacePath);
-    this.filesystemMonitor = new FilesystemMonitor();
-    this.networkMonitor = new PassiveNetworkMonitor();
-    this.secretDetector = new SecretDetector();
-    this.policyEngine = new PolicyEngine();
-    
-    // Initialize OpenClaw adapter if needed
-    if (options.agent === "openclaw") {
-      this.openclawAdapter = new OpenClawAdapter();
-    }
+  constructor(private options: TrackhoundOptions) {
+    this.runId = this.generateRunId();
+    this.runDir = path.join(this.cwd, ".trackhound", "runs", this.runId);
   }
 
   /**
@@ -77,31 +48,32 @@ export class Trackhound extends EventEmitter {
     if (agentArgv.length === 0 || !agentArgv[0]) {
       throw new Error("No agent command specified");
     }
-    this.agentArgv = agentArgv;
 
     const removeSignalHandlers = this.installSignalHandlers();
-
     try {
-      await this.initialize();
+      await fs.mkdir(this.runDir, { recursive: true });
 
-      // Start recording
-      await this.startRecording();
-      
+      const tracer = this.options.trace === false ? null : detectTracer();
+      const traceLog = path.join(this.runDir, "trace.log");
+      const treeBefore = await snapshotTree(this.cwd);
+
+      // A single argument containing spaces (`trackhound run "npm test"`) is
+      // a shell command line; anything else is run directly, with no shell.
+      const command = agentArgv.length === 1 && /\s/.test(agentArgv[0])
+        ? ["/bin/sh", "-c", agentArgv[0]]
+        : agentArgv;
+
       // Run the agent, unless we were told to stop while still setting up
       const exitCode = this.pendingSignal
         ? 128 + (osConstants.signals[this.pendingSignal] ?? 0)
-        : await this.executeAgent(agentArgv);
-      
-      // Stop recording
-      await this.stopRecording();
-      
-      // Generate manifest
-      const result = await this.finalize(exitCode);
-      
-      return result;
-    } catch (error) {
-      await this.cleanup();
-      throw error;
+        : await this.processWrapper.spawn(tracer ? tracedArgv(tracer, traceLog, command) : command, {
+            cwd: this.cwd,
+            viaTracer: !!tracer,
+          });
+
+      const treeAfter = treeBefore ? await snapshotTree(this.cwd) : null;
+
+      return await this.finalize(agentArgv, exitCode, tracer, traceLog, treeBefore, treeAfter);
     } finally {
       removeSignalHandlers();
     }
@@ -141,283 +113,162 @@ export class Trackhound extends EventEmitter {
     };
   }
 
-  private async initialize(): Promise<void> {
-    // Create workspace
-    await fs.mkdir(this.config.workspacePath, { recursive: true });
-    
-    // Initialize trace writer
-    await this.traceWriter.initialize();
-    
-    // Capture initial git state
-    await this.captureGitBefore();
-    
-    // Load policy
-    await this.policyEngine.load();
+  private async finalize(
+    agentArgv: string[],
+    exitCode: number,
+    tracer: TracerInfo | null,
+    traceLog: string,
+    treeBefore: string | null,
+    treeAfter: string | null
+  ): Promise<RunResult> {
+    const durationMs = Date.now() - this.startTime.getTime();
+    const warnings: string[] = [];
+    const notes: string[] = [];
 
-    this.emit("initialized", { runId: this.config.runId });
-  }
-
-  private async startRecording(): Promise<void> {
-    // Start filesystem monitoring
-    await this.filesystemMonitor.start(
-      process.cwd(),
-      this.config.runId,
-      (event) => this.handleFilesystemEvent(event as FileEvent)
-    );
-    
-    // Start network monitoring
-    await this.networkMonitor.start(
-      this.config.runId,
-      (event) => {
-        this.networkConnections++;
-        this.events.push(event);
-        this.traceWriter.writeEvent(event);
-      }
-    );
-    
-    // Setup process wrapper event handlers
-    this.processWrapper.on("spawn", (data) => {
-      this.commands.push({
-        ts: new Date().toISOString(),
-        command: `${data.command} ${data.args?.join(" ") || ""}`
-      });
-    });
-
-    // Parse OpenClaw output if applicable
-    if (this.openclawAdapter) {
-      this.processWrapper.on("stdout", (data: string) => {
-        for (const line of data.split("\n")) {
-          const event = this.openclawAdapter!.parseOutput(line);
-          if (event) {
-            this.events.push(event);
-            this.traceWriter.writeEvent(event);
-            
-            // Log delegation events
-            if (event.action === "delegate") {
-              this.warnings.push(`OpenClaw delegated to ${event.childAgent}`);
-            }
-          }
-        }
-      });
+    // --- Files changed, from git ------------------------------------------
+    let changes: FileChange[] | null = null;
+    if (treeBefore && treeAfter) {
+      const diff = await diffTrees(this.cwd, treeBefore, treeAfter);
+      changes = diff.changes;
+      await fs.writeFile(path.join(this.runDir, "changes.patch"), diff.patch);
+    } else {
+      notes.push("Not a git repository: no before/after content diff.");
     }
 
-    this.emit("recording-started", { runId: this.config.runId });
-  }
+    // --- Everything else, from the kernel trace ---------------------------
+    let activity: Activity | null = null;
+    if (tracer) {
+      activity = await this.readActivity(traceLog);
+      await fs.writeFile(path.join(this.runDir, "activity.json"), JSON.stringify(activity, null, 2));
+      await gzipInPlace(traceLog);
+    } else {
+      const why = this.options.trace === false
+        ? "tracing was switched off"
+        : process.platform === "linux"
+          ? "strace is not installed or not permitted to trace here"
+          : `syscall tracing is only available on Linux, not ${process.platform}`;
+      notes.push(
+        `NOT TRACED (${why}): commands, file reads, writes outside the repository and network connections were not recorded.`
+      );
+      warnings.push(`Run was not traced: ${why}. Only the git diff is known.`);
+    }
 
-  private async executeAgent(agentArgv: string[]): Promise<number> {
-    const [command, ...args] = agentArgv;
+    if (activity) {
+      for (const s of activity.secrets) {
+        warnings.push(`Credential file opened (${s.access}): ${s.path}`);
+      }
+      for (const d of daemonSockets(activity)) {
+        warnings.push(`Talked to the ${d.daemon} daemon (${d.address}); what it did on the agent's behalf is outside the trace`);
+      }
+      const outside = writesOutsideRepo(activity);
+      if (outside.length > 0) {
+        warnings.push(`${outside.length} file(s) written outside the repository`);
+      }
+    }
 
-    // A single argument containing spaces (`trackhound run "npm test"`) is a
-    // shell command line; anything else is run directly, with no shell.
-    const shell = args.length === 0 && /\s/.test(command);
-
-    return await this.processWrapper.spawn(command, args, {
-      cwd: process.cwd(),
-      shell,
-    });
-  }
-
-  private async stopRecording(): Promise<void> {
-    // Stop all monitors
-    await this.filesystemMonitor.stop();
-    await this.networkMonitor.stop();
-    
-    // Close trace writer
-    await this.traceWriter.close();
-    
-    // Capture final git state
-    await this.captureGitAfter();
-    
-    this.emit("recording-stopped", { runId: this.config.runId });
-  }
-
-  private async finalize(exitCode: number): Promise<RunResult> {
-    const endTime = new Date();
-    const durationMs = endTime.getTime() - this.config.startTime.getTime();
-    
-    // Get git info
-    const gitInfo = await this.getGitInfo();
-    
-    // Calculate risk score
-    const riskScore = calculateRisk({
-      filesModified: this.filesModified,
-      commandsRun: this.commands.length,
-      networkConnections: this.networkConnections,
-      secretsAccessed: this.secretsAccessed,
-      warnings: this.warnings.length,
-    });
-    
-    // Generate summary
-    const summary = {
-      filesModified: this.filesModified,
-      commandsRun: this.commands.length,
-      networkConnections: this.networkConnections,
-      secretsAccessed: this.secretsAccessed,
-      riskScore: riskScore.score,
-      riskLevel: riskScore.level,
+    const coverage: Coverage = {
+      syscalls: !!activity,
+      tracer: tracer?.version,
+      gitSnapshot: changes !== null,
+      notes,
     };
 
-    // Generate manifest
+    const risk = calculateRisk({
+      traced: !!activity,
+      secretsAccessed: activity?.secrets.length ?? 0,
+      writesOutsideRepo: activity ? writesOutsideRepo(activity).length : 0,
+      remoteEndpoints: activity ? remoteEndpoints(activity).length : 0,
+      daemonSockets: activity ? daemonSockets(activity).length : 0,
+    });
+
+    const summary: RunSummary = {
+      filesChanged: changes?.length ?? 0,
+      commandsRun: activity?.commands.reduce((n, c) => n + c.count, 0) ?? 0,
+      filesRead: activity ? activity.files.filter((f) => f.reads > 0).length + activity.systemFilesRead : 0,
+      filesWritten: activity?.files.filter((f) => f.writes > 0).length ?? 0,
+      writesOutsideRepo: activity ? writesOutsideRepo(activity).length : 0,
+      secretsAccessed: activity?.secrets.length ?? 0,
+      remoteEndpoints: activity ? remoteEndpoints(activity).length : 0,
+      daemonSockets: activity ? daemonSockets(activity).length : 0,
+      riskScore: risk.score,
+      riskLevel: risk.level,
+      riskReasons: risk.reasons,
+    };
+
     const manifest: RunManifest = {
-      schema: "trackhound.manifest.v1",
+      schema: "trackhound.manifest.v2",
       run: {
-        id: this.config.runId,
-        name: this.config.name,
-        timestamp: this.config.startTime.toISOString(),
+        id: this.runId,
+        name: this.options.name,
+        timestamp: this.startTime.toISOString(),
         durationMs,
         exitCode,
       },
       agent: {
-        name: this.config.agent || "unknown",
-        command: this.agentArgv,
+        name: this.options.agent || path.basename(agentArgv[0]),
+        command: agentArgv,
       },
       repo: {
-        root: process.cwd(),
-        git: gitInfo,
+        root: this.cwd,
+        git: await gitInfo(this.cwd),
       },
+      coverage,
       summary,
-      warnings: this.warnings,
+      warnings,
     };
-    
-    // OpenClaw-specific enrichment
-    if (this.openclawAdapter) {
-      manifest.agentMetadata = {
-        openclaw: this.openclawAdapter.getDelegationTree(),
-        tree: this.openclawAdapter.formatTree(),
-      };
-      
-      // Add formatted tree to warnings for display
-      const tree = this.openclawAdapter.formatTree();
-      this.warnings.unshift(tree);
-    }
-    
-    // Write manifest
-    await this.traceWriter.writeManifest(manifest);
 
-    // Generate report
-    const { ReportGenerator } = await import("../reports/report-generator.js");
-    const generator = new ReportGenerator(manifest);
-    await generator.generateMarkdownReport();
-    await generator.generateHtml();
-    
-    // Print summary
-    console.log("\n" + "=".repeat(50));
-    console.log("📊 Trackhound Summary");
-    console.log("=".repeat(50));
-    console.log(`Files Modified:     ${summary.filesModified}`);
-    console.log(`Commands Run:       ${summary.commandsRun}`);
-    console.log(`Network Connections: ${summary.networkConnections}`);
-    console.log(`Secrets Accessed:   ${summary.secretsAccessed}`);
-    console.log(`Risk Score:         ${summary.riskScore} (${summary.riskLevel})`);
-    console.log("=".repeat(50));
-    
-    if (this.warnings.length > 0) {
-      console.log("\n⚠️  Warnings:");
-      this.warnings.forEach(w => console.log(`  - ${w}`));
+    await fs.writeFile(path.join(this.runDir, "manifest.json"), JSON.stringify(manifest, null, 2));
+    if (changes) {
+      await fs.writeFile(path.join(this.runDir, "changes.json"), JSON.stringify(changes, null, 2));
     }
-    
-    return {
-      runId: this.config.runId,
-      durationMs,
-      exitCode,
-      warnings: this.warnings,
-    };
+
+    const generator = new ReportGenerator({ manifest, activity, changes });
+    await fs.writeFile(path.join(this.runDir, "report.md"), generator.generateMarkdown());
+    await fs.writeFile(path.join(this.runDir, "report.html"), generator.generateHtml());
+
+    console.log("\n" + generator.generateSummary());
+
+    return { runId: this.runId, durationMs, exitCode, warnings };
   }
 
-  private handleFilesystemEvent(event: FileEvent): void {
-    if (event.type === "file.write" || event.type === "file.delete") {
-      this.filesModified++;
-    }
-    
-    // Check for secret access
-    if (event.path && this.secretDetector.isSecretPath(event.path)) {
-      this.secretsAccessed++;
-      this.warnings.push(`Secret file touched: ${event.path}`);
-      
-      const secretEvent: AgentEvent = {
-        ts: event.ts,
-        type: "secret.access",
-        runId: this.config.runId,
-        path: event.path,
-        category: this.secretDetector.getSecretCategory(event.path) || "other",
-        redacted: true,
-      };
-      
-      this.traceWriter.writeEvent(secretEvent);
-    }
-    
-    // Check policy
-    if (event.type === "file.write") {
-      const decision = this.policyEngine.evaluateFilesystem(event);
-      if (decision.action !== "allow") {
-        this.warnings.push(`Policy ${decision.action}: ${decision.reason}`);
+  /** Condense the trace into activity.json and write events.jsonl. */
+  private async readActivity(traceLog: string): Promise<Activity> {
+    const ctx = defaultZoneContext(this.cwd);
+    const collector = new ActivityCollector(ctx);
+    const events = createWriteStream(path.join(this.runDir, "events.jsonl"));
+
+    try {
+      for await (const event of readTrace(traceLog, this.cwd)) {
+        collector.add(event);
+
+        // events.jsonl is the readable timeline; the full, unfiltered record
+        // stays in trace.log.gz. Skip device noise and reads of system files.
+        if (event.kind === "open") {
+          const zone = classify(event.path, ctx);
+          if (zone === "device" || (zone === "system" && !event.write)) continue;
+        }
+        const { ts, ...rest } = event;
+        events.write(JSON.stringify({ ts: new Date(ts * 1000).toISOString(), runId: this.runId, ...rest }) + "\n");
       }
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error; // tracer wrote nothing
     }
-    
-    this.events.push(event);
-    this.traceWriter.writeEvent(event);
-  }
 
-  private async captureGitBefore(): Promise<void> {
-    try {
-      const { execAsync } = await import("../utils/exec.js");
-      const patchPath = path.join(this.config.workspacePath, "git-before.patch");
-      
-      const { stdout } = await execAsync("git diff 2>/dev/null || echo ''", { cwd: process.cwd() });
-      await fs.writeFile(patchPath, stdout);
-    } catch {
-      // Not a git repo
-    }
-  }
-
-  private async captureGitAfter(): Promise<void> {
-    try {
-      const { execAsync } = await import("../utils/exec.js");
-      const patchPath = path.join(this.config.workspacePath, "git-after.patch");
-      
-      const { stdout } = await execAsync("git diff 2>/dev/null || echo ''", { cwd: process.cwd() });
-      await fs.writeFile(patchPath, stdout);
-    } catch {
-      // Not a git repo
-    }
-  }
-
-  private async getGitInfo(): Promise<any> {
-    try {
-      const { execAsync } = await import("../utils/exec.js");
-      
-      const [{ stdout: branch }, { stdout: commit }, { stdout: status }] = await Promise.all([
-        execAsync("git branch --show-current 2>/dev/null || echo 'unknown'", { cwd: process.cwd() }),
-        execAsync("git rev-parse HEAD 2>/dev/null || echo 'unknown'", { cwd: process.cwd() }),
-        execAsync("git status --porcelain 2>/dev/null || echo ''", { cwd: process.cwd() }),
-      ]);
-      
-      return {
-        isRepo: true,
-        branch: branch.trim(),
-        // Truncate commit to 8 characters
-        commit: commit.trim().slice(0, 8),
-        dirty: status.trim().length > 0,
-      };
-    } catch {
-      return { isRepo: false };
-    }
-  }
-
-  private async cleanup(): Promise<void> {
-    try {
-      await this.filesystemMonitor.stop();
-      await this.networkMonitor.stop();
-      await this.traceWriter.close();
-    } catch {
-      // Ignore cleanup errors
-    }
+    await new Promise<void>((resolve) => events.end(resolve));
+    return collector.result();
   }
 
   private generateRunId(): string {
-    const now = new Date();
-    const timestamp = now.toISOString().replace(/[:.]/g, "-").slice(0, -5);
-    const shortId = nanoid(6);
-    return `${timestamp}_${shortId}`;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, -5);
+    return `${timestamp}_${nanoid(6)}`;
+  }
+}
+
+async function gzipInPlace(file: string): Promise<void> {
+  try {
+    await pipeline(createReadStream(file), createGzip(), createWriteStream(file + ".gz"));
+    await fs.rm(file);
+  } catch {
+    // Keep the uncompressed log if compression fails
   }
 }

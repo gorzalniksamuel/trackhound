@@ -1,14 +1,16 @@
 /**
  * Risk scoring
- * Single source of truth for the score shown in the run summary and reports
+ * Single source of truth for the score shown in the run summary and reports.
+ * Rule-based and explainable: every point comes with a reason.
  */
 
 export interface RiskInput {
-  filesModified: number;
-  commandsRun: number;
-  networkConnections: number;
+  /** false when the run was not syscall-traced: the score would be a guess */
+  traced: boolean;
   secretsAccessed: number;
-  warnings: number;
+  writesOutsideRepo: number;
+  remoteEndpoints: number;
+  daemonSockets: number;
 }
 
 export interface RiskResult {
@@ -18,18 +20,33 @@ export interface RiskResult {
 }
 
 export function calculateRisk(input: RiskInput): RiskResult {
+  if (!input.traced) {
+    return {
+      score: 0,
+      level: "Unknown ⚪",
+      reasons: ["run was not traced, so activity outside the git diff is unknown"],
+    };
+  }
+
   const reasons: string[] = [];
-
   let score = 0;
-  score += input.filesModified * 1;
-  score += input.commandsRun * 0.5;
-  score += input.networkConnections * 2;
-  score += input.secretsAccessed * 10;
-  score += input.warnings * 3;
 
-  if (input.networkConnections > 0) reasons.push("external network activity");
-  if (input.secretsAccessed > 0) reasons.push("secret file access");
-  if (input.warnings > 0) reasons.push(`${input.warnings} warning(s)`);
+  if (input.secretsAccessed > 0) {
+    score += input.secretsAccessed * 10;
+    reasons.push(`${input.secretsAccessed} credential file(s) opened`);
+  }
+  if (input.daemonSockets > 0) {
+    score += input.daemonSockets * 5;
+    reasons.push(`${input.daemonSockets} daemon socket(s) used (work outside the trace)`);
+  }
+  if (input.writesOutsideRepo > 0) {
+    score += Math.min(input.writesOutsideRepo * 3, 15);
+    reasons.push(`${input.writesOutsideRepo} file(s) written outside the repository`);
+  }
+  if (input.remoteEndpoints > 0) {
+    score += Math.min(input.remoteEndpoints, 10);
+    reasons.push(`${input.remoteEndpoints} remote endpoint(s) contacted`);
+  }
 
   return { score, level: riskLevel(score), reasons };
 }
