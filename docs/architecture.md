@@ -69,3 +69,18 @@ the agent's own exit code is taken from the trace.
 - A sandbox (container or namespaces) in which the proxy is the only way out
   and io_uring is disabled, turning "observed" into "could not have done
   anything else", and making policy enforcement possible.
+
+## Dashboard (`src/dashboard/`)
+
+`trackhound dashboard` is a small HTTP server over the run records, with no
+state of its own.
+
+- `data.ts` finds run directories below the given directories (and the
+  directories directly inside them) and reads them. A directory with a
+  manifest is a finished run; one with a trace log and no manifest is a run
+  still being recorded, and its trace is parsed on request for the live view.
+- `server.ts` serves the page and a read-only JSON API (`/api/runs`,
+  `/api/runs/<id>`, `/api/runs/<id>/patch`). A run id is only ever matched
+  against the ids the scan found; it is never used to build a path.
+- `page.ts` is the page: one self-contained document without external
+  requests. Everything from the records is written as text, never as markup.

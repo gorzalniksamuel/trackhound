@@ -9,6 +9,8 @@ export { detectTracer, readTrace, LineAssembler, TraceInterpreter } from "./reco
 export { snapshotTree, diffTrees } from "./recorders/git-tree.js";
 export { ReportGenerator } from "./reports/report-generator.js";
 export { VERSION } from "./version.js";
+export { createDashboardServer } from "./dashboard/server.js";
+export { findRuns, loadRun, buildTimeline } from "./dashboard/data.js";
 export * from "./types/index.js";
 
 export { AGENT_PROFILES, detectAgent, assessPosture } from "./agents/profiles.js";

@@ -222,7 +222,31 @@ trackhound report [run-id]              Show a report (default: latest run)
     --html                 Write the HTML report and print its path
     --json                 Print the manifest
 trackhound list [--json]                List recorded runs
+trackhound dashboard [options]          Serve a read-only web view of the recorded runs
+    -p, --port <port>      Port to listen on (default: 8796)
+    --host <address>       Address to bind to (default: 127.0.0.1)
+    -d, --dir <path...>    Directories to look for runs in, with the
+                           directories directly inside them (default: here)
 ```
+
+### Dashboard
+
+`trackhound dashboard` shows the recorded runs in the browser: risk, an
+activity timeline, the agent's permissions and sandbox, tool calls, the
+repository diff, commands, network endpoints and files. A run that is still
+going is listed as "Recording" with a live feed of its latest events.
+
+Point it at a directory that holds several repositories to see all of their
+runs in one place:
+
+```
+trackhound dashboard --dir ~/code
+```
+
+The dashboard only reads the records and changes nothing. Records contain
+command lines and file paths, so it binds to localhost by default; to open
+it from other devices, put it behind something private (a VPN or an
+authenticated reverse proxy) rather than binding it to a public address.
 
 ---
 

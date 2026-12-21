@@ -12,6 +12,8 @@ import { Trackhound } from "./core/trackhound.js";
 import { ReportGenerator, formatDuration } from "./reports/report-generator.js";
 import { RunManifest, RunRecord } from "./types/index.js";
 import { VERSION } from "./version.js";
+import { createDashboardServer } from "./dashboard/server.js";
+import type { AddressInfo } from "net";
 
 const program = new Command();
 
@@ -122,6 +124,32 @@ program
       }
     });
     console.log();
+  });
+
+program
+  .command("dashboard")
+  .description("Serve a read-only web view of the recorded sessions")
+  .option("-p, --port <port>", "Port to listen on", "8796")
+  .option("--host <address>", "Address to bind to; records hold command lines and paths, so keep it private", "127.0.0.1")
+  .option("-d, --dir <path...>", "Directories to look for runs in, with the directories directly inside them (default: here)")
+  .action(async (options: { port: string; host: string; dir?: string[] }) => {
+    const port = Number(options.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      console.error(chalk.red(`Not a port number: ${options.port}`));
+      process.exit(1);
+    }
+    const dirs = (options.dir ?? [process.cwd()]).map((d) => path.resolve(d));
+    const server = createDashboardServer({ dirs });
+    server.on("error", (error: NodeJS.ErrnoException) => {
+      console.error(chalk.red(error.code === "EADDRINUSE" ? `Port ${port} on ${options.host} is already in use.` : error.message));
+      process.exit(1);
+    });
+    server.listen(port, options.host, () => {
+      const address = server.address() as AddressInfo;
+      const host = address.family === "IPv6" ? `[${address.address}]` : address.address;
+      console.log(`🐕 Trackhound dashboard: http://${host}:${address.port}`);
+      console.log(chalk.gray(`   Showing runs under ${dirs.join(", ")}`));
+    });
   });
 
 function runsPath(): string {
