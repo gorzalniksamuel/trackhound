@@ -35,7 +35,9 @@ export class ReportGenerator {
     const s = manifest.summary;
     const bar = "=".repeat(50);
     const lines = [bar, "📊 Trackhound Summary", bar];
-    const changed = manifest.coverage.gitSnapshot ? String(s.filesChanged) : "n/a (not a git repository)";
+    const changed = manifest.coverage.gitSnapshot
+      ? String(s.filesChanged)
+      : manifest.repo.git.isRepo ? "n/a (git snapshot failed)" : "n/a (not a git repository)";
 
     if (manifest.coverage.syscalls) {
       lines.push(

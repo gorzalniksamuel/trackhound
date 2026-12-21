@@ -12,7 +12,7 @@ import { createGzip } from "zlib";
 import { nanoid } from "nanoid";
 import { ProcessWrapper } from "../recorders/process-wrapper.js";
 import { detectTracer, tracedArgv, readTrace, TracerInfo } from "../recorders/syscall-tracer.js";
-import { snapshotTree, diffTrees, gitInfo, FileChange } from "../recorders/git-tree.js";
+import { snapshotTree, diffTrees, gitInfo, isGitRepo, FileChange } from "../recorders/git-tree.js";
 import {
   Activity,
   ActivityCollector,
@@ -141,7 +141,11 @@ export class Trackhound {
       changes = diff.changes;
       await fs.writeFile(path.join(this.runDir, "changes.patch"), diff.patch);
     } else {
-      notes.push("Not a git repository: no before/after content diff.");
+      notes.push(
+        (await isGitRepo(this.cwd))
+          ? "The git snapshot of the working tree failed (git could not add a file): no before/after content diff."
+          : "Not a git repository: no before/after content diff."
+      );
     }
 
     // --- Everything else, from the kernel trace ---------------------------
