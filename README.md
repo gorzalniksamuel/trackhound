@@ -11,23 +11,22 @@ Know exactly what your AI agent did—before you review the diff.
 
 ## Project status
 
-Trackhound is early (v0.2.x). This is what the current release actually does:
+Trackhound is early (v0.3). What it does today:
 
 | Area | Status |
 |------|--------|
-| Wrap any CLI command, pass its arguments through, return its exit code | ✅ Works |
-| Run manifest, Markdown and HTML report, `list` / `report` | ✅ Works |
-| File writes and deletes in recently changed, non-hidden paths | 🟡 Partial |
-| `git diff` before and after the run (tracked files only) | 🟡 Partial |
-| Secret detection (path patterns, on written files only) | 🟡 Partial |
-| Network connections (machine-wide `lsof` polling, IPs only) | 🟡 Partial |
-| File *reads*, commands run inside the agent, package installs | ❌ Not yet |
-| Interactive terminal (PTY) capture and `terminal.cast` | ❌ Not yet |
-| Policy enforcement (`warn` / `enforce`) | ❌ Not yet |
-| `replay`, `compare`, TUI, MCP proxy | ❌ Not yet |
+| Syscall trace of the whole process tree: commands, file reads/writes/deletes, connections | ✅ Linux (needs `strace`) |
+| Exact before/after git snapshot, including untracked files | ✅ Linux, macOS |
+| Credential-file detection from real file opens | ✅ Linux |
+| Interactive agents (the agent keeps the real terminal) | ✅ |
+| Markdown / HTML report, `list`, `report` | ✅ |
+| Hostnames for remote endpoints (only IP addresses today) | ❌ Not yet |
+| Sandbox that makes the trace impossible to step outside of | ❌ Not yet |
+| Policy enforcement (block instead of report) | ❌ Not yet |
+| Syscall tracing on macOS / Windows | ❌ Run the agent in a Linux container |
 
-The sections below describe where the project is heading; anything not marked
-as working above is roadmap.
+On a platform without tracing, Trackhound still runs the agent and records the
+git diff, and the report says in plain words that the run was **not traced**.
 
 ---
 
@@ -41,171 +40,215 @@ AI coding agents are evolving from autocomplete into autonomous operators. You t
 - Access secrets and credentials
 - Run shell commands in your environment
 
-**What Trackhound is built to track:**
+**Trackhound records, by asking the kernel rather than the agent:**
 
-- 📁 **Files touched** - Reads, writes, deletes across your repo
-- 🖥️ **Commands run** - Shell executions with args and exit codes
-- 📦 **Packages installed** - npm, pip, cargo, and more
-- 🌐 **Network calls** - External domains and APIs contacted
-- 🔐 **Secrets accessed** - .env, SSH keys, credentials
-- 📝 **Git changes** - Complete before/after diffs
-- ⚠️ **Risk analysis** - Behavioral anomalies and policy violations
+- 🖥️ **Every command** the agent and its subprocesses started, with arguments
+- 📁 **Every file opened** — read or written, inside the repository or anywhere else
+- 🔐 **Credential files touched** — `.env`, SSH keys, cloud and registry tokens — as real opens, not guesses
+- 🌐 **Every connection** — remote addresses and local daemon sockets
+- 📦 **Package installs and downloads** the agent triggered
+- 📝 **The exact git diff** of the run, including new files
 
 ---
 
 ## Quick Start
 
 ```bash
-# Install
+# Requirements: Node.js 20+, Linux with strace (apt install strace)
 npm install -g trackhound
 
-# Record a Codex session
-trackhound run -- codex
-
-# Record Claude Code
+# Record a Claude Code session
 trackhound run -- claude
 
-# View the report
+# Record any other agent or command
+trackhound run -- codex
+trackhound run -- npm test
+
+# View the report of the last run
 trackhound report
 ```
 
+The agent's arguments are passed through unchanged, it keeps your terminal,
+and `trackhound run` exits with the agent's exit code.
+
 ---
 
-## Example Report
+## Example report
 
-*Target output — the current report covers the summary counts, warnings and git state.*
+From a real Claude Code session asked to fix a failing test:
 
 ```
-Run: fix-auth-bug
-Agent: codex
-Duration: 14m 22s
-Risk Score: Medium ⚠️
-Tracked By: Trackhound
+## Risk Score: Medium 🟡
+**13 points** - 1 credential file(s) opened, 3 remote endpoint(s) contacted
 
-Summary:
-- Modified 6 files
-- Ran 18 shell commands
-- Installed 2 npm packages
-- Contacted 4 external domains
-- ⚠️ Read sensitive file: .env.local
-- ✅ Tests passed
+## Coverage
+- Process tree traced at the syscall level (strace 6.8)
+- Exact before/after snapshot of the working tree
 
-Notable Events:
-🔴 [WARN] Agent read .env.local after task prompt did not mention secrets
-🔴 [WARN] New dependency added: jsonwebtoken@latest
-✅ [OK] Tests passed: npm test
-✅ [OK] Final git diff limited to src/auth/* and package-lock.json
+## Files changed in the repository (1)
+- modified: calc.py
+
+## Credential files opened (1)
+- env (read): ~/project/.env
+
+## Written outside the repository (0)
+
+## Written in the repository but not in the git diff (1)
+- __pycache__/calc.cpython-312.pyc
+- plus 2 temporary file(s) created and removed again
+
+## Package installs and downloads (1)
+- npx @playwright/mcp@latest
+
+## Remote endpoints (3)
+- 160.79.104.10 port 443 (26x)
+...
+
+## Commands run (31 runs, 28 distinct)
+...
 ```
 
 ---
 
-## Sniffing Out Agent Behavior
+## What "everything" means
 
-Like a bloodhound tracking a scent, **Trackhound follows the trail** your AI agent leaves behind:
+Trackhound's guarantee is: **every program the agent's process tree ran, every
+file it opened, deleted or renamed, and every connection it made, on this
+machine.** That comes from the kernel, so it does not depend on the agent
+reporting honestly or on its output format.
 
-- Which files were sniffed before the fix?
-- What commands were run in the background?
-- Where did the agent wander on the network?
-- Did it dig into any secrets?
+What no wrapper on your machine can see, and the report says so:
 
-**Full trace visibility. No more blind trust.**
+- **Remote actions** — after `ssh` or a cloud API call, you see the connection, not what happened on the other side.
+- **Encrypted content** — you see where traffic went, not what was sent.
+- **Daemons** — work handed to an already-running service (for example Docker through its socket, or an agent's own background service) happens outside the traced tree. Trackhound flags the socket, and warns for agents known to work this way.
+- **Provider-side tools** — a web search the model runs on the vendor's servers never touches your machine.
+- **io_uring** — file and network operations submitted through io_uring are not syscalls and are not traced. Trackhound names the programs that set it up.
+
+Beyond the plain record, the report calls out what a reviewer would want to
+see first: writes to git hooks, shell startup files, SSH access, scheduled
+jobs and the agent's own permission or instruction files; ports opened to
+other machines; and processes still running after the agent exited (they stay
+traced until they end, or until you press Ctrl-C, which stops them).
+
+Other limits of tracing with `strace`: setuid programs such as `sudo` lose their
+privileges while traced, and a traced program cannot itself be debugged.
 
 ---
 
-## Supported Agents
+## Agents
 
-| Agent | Status | Notes |
-|-------|--------|-------|
-| [OpenAI Codex](https://github.com/openai/codex) | 🟡 Basic | Generic process wrapper |
-| [Claude Code](https://github.com/anthropics/claude-code) | 🟡 Basic | Generic process wrapper; output is piped, not a PTY |
-| [OpenCode](https://github.com/opencode-ai/opencode) | 🟡 Basic | Generic process wrapper |
-| [OpenClaw](https://github.com/openclaw/openclaw) | 🟡 Basic | Parses output for delegated sub-agents (`--agent openclaw`) |
-| Pipedream / Pi | 🔄 Planned | Via OpenClaw integration |
-| Custom agents | 🟡 Basic | Any non-interactive CLI process |
+Tracing works on any command. For the agents below Trackhound also reads the
+command line and environment for the approval and sandbox settings, and warns
+when an agent runs with **no approval step and no sandbox**, or does its work
+somewhere the trace cannot reach.
+
+| Agent | Out of the box | Trackhound warns when | Work that leaves the trace |
+| --- | --- | --- | --- |
+| Claude Code (`claude`) | asks, no sandbox | `--dangerously-skip-permissions`, `--permission-mode bypassPermissions` | `--bg` (separate supervisor), `--cloud` |
+| Codex CLI (`codex`) | asks, sandboxed (bubblewrap) | `--dangerously-bypass-approvals-and-sandbox`, `-s danger-full-access` with `-a never` | `--cloud`, `--remote` |
+| Gemini CLI (`gemini`) | asks, no sandbox | `--yolo`, `--approval-mode yolo` without a sandbox | container sandbox (`--sandbox`, `GEMINI_SANDBOX`) |
+| OpenCode (`opencode`) | no approval, no sandbox | always | shared background service unless `--standalone`; `--server` |
+| GitHub Copilot CLI (`copilot`) | asks, no sandbox | `--allow-all`, `--yolo`, `COPILOT_ALLOW_ALL` | `--connect` (cloud sessions) |
+| Aider (`aider`) | asks, no sandbox | `--yes-always`, `AIDER_YES_ALWAYS` | none |
+| Amp (`amp`) | no approval, no sandbox | always | `--executor orb` / `runner:…`, `-ox` |
+| Goose (`goose`) | no approval, no sandbox | unless `GOOSE_MODE=approve` | servers started beforehand |
+| Grok Build / Cursor CLI (`grok`, `cursor-agent`) | asks, no sandbox | `--always-approve`, `--yolo`, `--force` | cloud agents |
+| Qwen Code, Factory Droid, Crush, Cline CLI | asks, no sandbox | their `--yolo` / skip-permissions flags | Qwen's container sandbox |
+
+Claude Code and Codex are tested against the real programs (Claude Code 2.1,
+Codex CLI 0.179). The other rows come from the vendors' documentation as of
+December 2026 and are exercised only with stand-in scripts; treat them as a
+starting point and please report differences.
+
+**Session logs.** Claude Code and Codex keep their own log of each session.
+Trackhound finds it through the trace (the file the agent wrote during the
+run), lists the tool calls the agent reports, with Claude Code's permission
+decision for each, and takes the permission mode and sandbox that were really
+in force from it instead of from the command line. A sandbox the agent builds
+(bubblewrap, user namespaces) is recognised in the trace, and tracing
+continues inside it.
 
 ---
 
-## What's Recorded?
+## What's recorded
 
 ```
 .trackhound/
 └── runs/
-    └── 2026-05-08T10-22-31_AbC123/
-        ├── manifest.json       # Run metadata, summary, risk score
-        ├── events.jsonl        # Time-ordered event stream
-        ├── output.log          # Captured stdout / stderr
-        ├── git-before.patch    # `git diff` before the run
-        ├── git-after.patch     # `git diff` after the run
-        ├── report.md           # Human-readable summary
-        └── report.html         # HTML report
+    └── 2026-12-20T01-25-55_bTpMEr/
+        ├── manifest.json     # Run metadata, coverage, summary, risk, warnings
+        ├── activity.json     # Condensed: commands, files, network, credentials, listening ports, sandboxes
+        ├── tools.json        # Tool calls from the agent's own session log (Claude Code, Codex)
+        ├── events.jsonl      # Time-ordered events (system-file reads omitted)
+        ├── trace.log.gz      # The complete, unfiltered syscall trace
+        ├── changes.json      # Files changed in the repository (git)
+        ├── changes.patch     # The exact diff of the run
+        ├── report.md
+        └── report.html
 ```
 
-Planned: `terminal.cast`, file snapshots, `network.json`, `packages.json`.
+Captured command lines are stored as typed. If you pass secrets as command-line
+arguments they will be in the trace; `.trackhound/` should stay out of version
+control.
 
 ---
 
-## Features
+## Overhead
 
-*Design goals — see [Project status](#project-status) for what is implemented.*
+Only the traced syscalls stop the process (strace's seccomp filter), so the cost
+depends on how file-heavy the work is. Measured on one machine, wall-clock,
+including Trackhound's own start-up and report generation:
 
-- 🔍 **Universal Agent Support** - Works with any agent via process wrapper
-- 📊 **Rich Reports** - Markdown, HTML, and terminal output
-- 🔐 **Secret Detection** - Warns when agents access sensitive files
-- 📈 **Risk Scoring** - Explainable, rule-based risk assessment
-- 🎬 **Replay Mode** - Step through what the agent did
-- 🔄 **Git Integration** - Pre/post snapshots and diff tracking
-- 🛡️ **Policy Engine** - Optional blocking/warning for risky actions
-- 🧩 **MCP Proxy** - Intercept and log MCP tool calls
+| Workload | Plain | Traced |
+|----------|-------|--------|
+| `npm ci` (230 packages, 4,500 files written) | 3.0 s | 4.3 s |
+| `tsc` build | 2.9 s | 3.6 s |
+| `vitest` single file | 1.6 s | 2.1 s |
+
+An agent session spends most of its time waiting for the model, so the
+difference is hard to notice there.
 
 ---
 
-## Policy Configuration
+## CLI
 
-*Not enforced yet — the policy file format is still a draft.*
-
-Create `.trackhound/policy.yml` to set boundaries:
-
-```yaml
-mode: warn  # off | record | warn | enforce
-
-allowed_paths:
-  - src/**
-  - tests/**
-  - package.json
-  - package-lock.json
-
-blocked_paths:
-  - .env*
-  - ~/.ssh/**
-  - ~/.aws/**
-
-groups:
-  secrets:
-    warn: true
-  network:
-    unknown_domains: warn
-  packages:
-    require_approval: true
-    block_latest: true
-
-commands:
-  block:
-    - "rm -rf /"
-    - "curl * | sh"
-  require_approval:
-    - "npm install *"
-    - "pip install *"
+```
+trackhound run [options] -- <command>   Record a session
+    -n, --name <name>      Name the run
+    -a, --agent <agent>    Agent name for the report (default: the command name)
+    --no-trace             Do not trace syscalls; record the git diff only
+trackhound report [run-id]              Show a report (default: latest run)
+    --html                 Write the HTML report and print its path
+    --json                 Print the manifest
+trackhound list [--json]                List recorded runs
 ```
 
 ---
 
-## Installation
+## How it works
+
+```
+trackhound run -- claude
+      |
+      |-- git tree snapshot (before)
+      |
+      |-- strace -f --seccomp-bpf ... -- claude      <- agent keeps the terminal
+      |        records execve / open / unlink / rename / connect
+      |        for the agent and every process it starts
+      |
+      |-- git tree snapshot (after)  ->  changes.patch
+      |
+      '-- trace.log -> events.jsonl + activity.json -> report
+```
+
+See [Architecture](./docs/architecture.md) and [Trace Format](./docs/trace-format.md).
+
+---
+
+## Installation from source
 
 ```bash
-# From npm (requires Node.js 20.19 or newer)
-npm install -g trackhound
-
-# From source
 git clone https://github.com/gorzalniksamuel/trackhound.git
 cd trackhound
 npm install
@@ -215,99 +258,17 @@ npm link
 
 ---
 
-## CLI Usage
-
-```
-trackhound run -- <agent-command>    # Record a session
-trackhound report [run-id]             # Generate report
-trackhound list                        # List recorded runs
-```
-
-`replay` and `compare` exist as placeholders and are not implemented yet.
-
----
-
-## Usage
-
-```bash
-# Record a session
-trackhound run -- <command>
-
-# Examples:
-trackhound run -- codex
-trackhound run -- claude
-trackhound run --agent openclaw -- openclaw coding-agent
-trackhound run -- npx opencode
-
-# View reports
-trackhound report              # Last run
-trackhound report <run-id>     # Specific run
-trackhound report --html       # Write the HTML report
-trackhound report --json       # Print the manifest
-
-# List runs
-trackhound list
-trackhound list --json
-```
-
-The agent's arguments are passed through unchanged and `trackhound run` exits
-with the agent's exit code, so it can be dropped into scripts and CI.
-
----
-
-## Architecture
-
-*Target architecture; the PTY recorder, process monitor and network proxy are not wired in yet.*
-
-Trackhound uses a lightweight supervisor process that wraps your agent:
-
-```
-trackhound run -- codex
-      |
-      v
-+------------------+
-|    Supervisor    |
-+------------------+
-  |        |        |        |        |
-  v        v        v        v        v
- PTY   Process   Filesystem  Git    Network
-Recorder Monitor  Monitor  Snapshotter  Proxy
-```
-
-**Key Components:**
-
-- **Supervisor** - Owns the agent process tree
-- **PTY Recorder** - Captures terminal I/O
-- **Process Monitor** - Tracks spawned processes  
-- **Filesystem Monitor** - Watches file reads/writes
-- **Git Snapshotter** - Pre/post run state
-- **Network Proxy** - Logs external connections
-- **Policy Engine** - Evaluates and enforces rules
-- **Trace Writer** - Streams events to disk
-
----
-
-## Documentation
-
-- [Architecture](./docs/architecture.md)
-- [Policy Reference](./docs/policy.md)
-- [Trace Format](./docs/trace-format.md)
-- [Contributing](./CONTRIBUTING.md)
-
----
-
 ## Roadmap
 
-- [x] MVP: Basic recording and reporting
-- [ ] Policy engine with warn/block modes
-- [ ] GitHub Action for PR audits
-- [ ] Agent-specific adapters (Codex, Claude)
-- [ ] MCP proxy support
-- [ ] TUI session viewer
-- [ ] Trace replay
-- [ ] Team dashboards
-- [ ] SARIF export
-- [ ] OpenTelemetry integration
+- [x] Kernel-level recording of commands, files and connections
+- [x] Exact git diff of the run
+- [ ] Hostnames for remote endpoints (logging proxy)
+- [ ] Sandbox mode: the agent can only reach the network through the proxy
+- [ ] Policy: scope limits and blocking, enforced by the sandbox
+- [ ] Dependency diff (manifests and lockfiles before / after)
+- [ ] GitHub Action / PR receipt
+- [ ] Agent hooks for the "why" (which prompt led to which command)
+- [ ] Replay and run comparison
 
 ---
 
