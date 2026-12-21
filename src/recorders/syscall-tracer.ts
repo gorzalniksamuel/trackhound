@@ -101,7 +101,14 @@ export interface RawSyscall {
  */
 export type TraceEvent =
   | { kind: "exec"; ts: number; pid: number; path: string; argv: string[] }
-  | { kind: "open"; ts: number; pid: number; path: string; read: boolean; write: boolean; create: boolean; setup?: true }
+  | {
+      kind: "open"; ts: number; pid: number; path: string; read: boolean; write: boolean;
+      /** The call makes the file if it is missing */
+      create: boolean;
+      /** The call fails on an existing file: it succeeded, so it made the file */
+      exclusive?: true;
+      setup?: true;
+    }
   | { kind: "delete"; ts: number; pid: number; path: string; setup?: true; dir?: true }
   | { kind: "rename"; ts: number; pid: number; from: string; to: string; setup?: true }
   /** A process started building a sandbox; `tool` is the program doing it */
@@ -381,7 +388,7 @@ export class TraceInterpreter {
         return {
           kind: "open", ts, pid,
           path: this.resolve(pid, name, dirIndex >= 0 ? a[dirIndex] : undefined),
-          read: false, write: true, create: true,
+          read: false, write: true, create: true, exclusive: true,
         };
       }
 
@@ -425,6 +432,7 @@ export class TraceInterpreter {
           read: !/O_WRONLY/.test(flags),
           write,
           create: /O_CREAT/.test(flags),
+          ...(/O_CREAT/.test(flags) && /O_EXCL/.test(flags) ? { exclusive: true as const } : {}),
         };
       }
 

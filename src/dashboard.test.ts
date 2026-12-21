@@ -8,6 +8,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { findRuns, loadRun, buildTimeline, liveActivity } from "./dashboard/data.js";
 import { createDashboardServer } from "./dashboard/server.js";
+import { PAGE } from "./dashboard/page.js";
 
 let root: string;
 
@@ -304,5 +305,11 @@ describe("trackhound dashboard", () => {
     } finally {
       child.kill();
     }
+  });
+});
+
+describe("the files table", () => {
+  it("tells a file that was created from one that may have been there before", () => {
+    expect(PAGE).toContain('f.maybeCreated ? "possibly created"');
   });
 });

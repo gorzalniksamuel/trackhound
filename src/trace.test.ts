@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { LineAssembler, TraceInterpreter, splitArgs, unescapeC, TraceEvent } from "./recorders/syscall-tracer.js";
-import { ActivityCollector, classify, secretCategory, packageCommands, ZoneContext } from "./core/activity.js";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { ActivityCollector, classify, secretCategory, packageCommands, settleCreated, ZoneContext } from "./core/activity.js";
 import { calculateRisk } from "./core/risk.js";
 
 // Lines as strace 6.8 writes them with `-f -y -ttt`
@@ -231,5 +234,80 @@ describe("risk from posture and sensitive writes", () => {
     const r = calculateRisk({ ...base, traced: false, unattended: true });
     expect(r.level).toMatch(/Unknown/);
     expect(r.reasons.join("\n")).toMatch(/no approval and no sandbox/);
+  });
+});
+
+describe("whether a file was created by the run", () => {
+  const ctx: ZoneContext = { repo: "/repo", home: "/home/u", tmp: ["/tmp"] };
+  const open = (p: string, extra: object = {}): TraceEvent =>
+    ({ kind: "open", ts: 5, pid: 1, path: p, read: false, write: true, create: true, ...extra });
+  const byPath = (c: ActivityCollector) => Object.fromEntries(c.result().files.map((f) => [f.path, f]));
+
+  it("reads from the call whether it could have opened an existing file", () => {
+    const events = interpret([
+      '1 1.0 openat(AT_FDCWD</repo>, "a", O_WRONLY|O_CREAT|O_EXCL, 0600) = 3</repo/a>',
+      '1 1.1 openat(AT_FDCWD</repo>, "b", O_WRONLY|O_CREAT|O_APPEND, 0666) = 3</repo/b>',
+      '1 1.2 symlink("a", "/repo/c") = 0',
+    ]);
+    expect(events.map((e) => (e as any).exclusive)).toEqual([true, undefined, true]);
+  });
+
+  it("calls a file created only when the call fails on an existing file", () => {
+    const c = new ActivityCollector(ctx);
+    c.add(open("/repo/exclusive", { exclusive: true }));
+    c.add(open("/repo/appended"));
+    c.add({ kind: "open", ts: 5, pid: 1, path: "/repo/read-first", read: true, write: false, create: false });
+    c.add(open("/repo/read-first", { exclusive: true }));
+    const f = byPath(c);
+    expect(f["/repo/exclusive"]).toMatchObject({ created: true });
+    expect(f["/repo/exclusive"].maybeCreated).toBeUndefined();
+    expect(f["/repo/appended"]).toMatchObject({ created: false, maybeCreated: true });
+    expect(f["/repo/read-first"]).toMatchObject({ created: false });
+    expect(f["/repo/read-first"].maybeCreated).toBeUndefined();
+  });
+
+  it("leaves the question open for a file that was replaced later in the run", () => {
+    const c = new ActivityCollector(ctx);
+    c.add(open("/repo/kept"));
+    c.add(open("/repo/removed"));
+    c.add({ kind: "delete", ts: 6, pid: 1, path: "/repo/removed" });
+    c.add(open("/repo/removed"));
+    c.add(open("/repo/replaced"));
+    c.add({ kind: "rename", ts: 6, pid: 1, from: "/repo/tmp", to: "/repo/replaced" });
+    expect(c.unsettled()).toEqual({ runStart: 5, paths: ["/repo/kept"] });
+  });
+
+  it("settles the open cases from when the file on disk was made", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trackhound-created-"));
+    try {
+      const old = path.join(dir, "old.txt");
+      const fresh = path.join(dir, "fresh.txt");
+      const gone = path.join(dir, "gone.txt");
+      fs.writeFileSync(old, "x");
+      await new Promise((r) => setTimeout(r, 300));
+      const runStart = Date.now() / 1000;
+      await new Promise((r) => setTimeout(r, 100));
+      fs.writeFileSync(fresh, "x");
+      fs.appendFileSync(old, "y");
+
+      const c = new ActivityCollector({ repo: dir, home: "/home/u", tmp: [] });
+      for (const p of [old, fresh, gone]) c.add(open(p, { ts: runStart }));
+      const activity = c.result();
+      await settleCreated(activity.files, c.unsettled());
+      const f = Object.fromEntries(activity.files.map((x) => [path.basename(x.path), x]));
+
+      expect(f["old.txt"].created).toBe(false);
+      expect(f["old.txt"].maybeCreated).toBeUndefined();
+      expect(f["gone.txt"]).toMatchObject({ created: false, maybeCreated: true });
+      // Not every file system records when a file was made
+      if (fs.statSync(fresh).birthtimeMs > 0) {
+        expect(f["fresh.txt"].created).toBe(true);
+        expect(f["fresh.txt"].maybeCreated).toBeUndefined();
+      } else {
+        expect(f["fresh.txt"]).toMatchObject({ created: false, maybeCreated: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
