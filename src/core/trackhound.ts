@@ -19,6 +19,7 @@ import {
   classify,
   defaultZoneContext,
   writesOutsideRepo,
+  settleCreated,
   remoteEndpoints,
   daemonSockets,
   sensitiveWrites,
@@ -355,7 +356,9 @@ export class Trackhound {
     }
 
     await new Promise<void>((resolve) => events.end(resolve));
-    return collector.result();
+    const activity = collector.result();
+    await settleCreated(activity.files, collector.unsettled());
+    return activity;
   }
 
   private generateRunId(): string {

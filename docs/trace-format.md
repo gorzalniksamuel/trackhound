@@ -74,6 +74,14 @@ read-only opens of system files (`/usr`, `/etc`, ...) are left out of
 }
 ```
 
+`created` is true only when the run made the file: either the call that opened
+it fails on an existing file (`O_EXCL`, `symlink`, `link`), or the file system's
+creation time for it lies within the run. A file first opened with "create if
+missing" that cannot be settled this way (it is gone again, was replaced later
+in the run, or the file system keeps no creation time) carries
+`"maybeCreated": true` instead. Records written before 0.3.2 set `created` for
+every such open, whether or not the file already existed.
+
 `zone` says where a file lives: `repo`, `agent` (the agent's own state, such as
 `~/.claude`), `temp`, `cache` (package-manager caches), `system`, `home` or
 `other`. A network entry with a `daemon` field is a local socket of a service

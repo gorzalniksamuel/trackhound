@@ -340,7 +340,7 @@ function filesCard(activity) {
       el("div", { class: "scroll" }, [table(
         [{ label: "Path" }, { label: "Where" }, { label: "Reads", num: true }, { label: "Writes", num: true }, { label: "" }],
         shown.map(function (f) {
-          var marks = [f.created ? "created" : null, f.deleted ? "deleted" : null, f.setup ? "sandbox setup" : null].filter(Boolean).join(", ");
+          var marks = [f.created ? "created" : f.maybeCreated ? "possibly created" : null, f.deleted ? "deleted" : null, f.setup ? "sandbox setup" : null].filter(Boolean).join(", ");
           return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag" + (f.zone === "repo" || f.zone === "temp" || f.zone === "cache" || f.zone === "agent" ? "" : f.writes > 0 ? " bad" : ""), text: f.zone }) }, { class: "num", text: num(f.reads) }, { class: "num", text: num(f.writes) }, { class: "muted", text: marks }]);
         })
       )])

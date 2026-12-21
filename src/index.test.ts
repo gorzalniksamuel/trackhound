@@ -246,4 +246,27 @@ describe("trackhound cli", () => {
     expect(report).toContain("Written outside the repository (1)");
     expect(report).toContain("192.0.2.1 port 9");
   });
+
+  it.runIf(canTrace)("marks only files the run made as created", () => {
+    git(cwd, "init", "-q");
+    fs.writeFileSync(path.join(cwd, "existing.txt"), "a\n");
+    git(cwd, "add", "-A");
+    git(cwd, "commit", "-qm", "init");
+
+    const res = th(cwd, "run", "--", "sh", "-c", "echo more >> existing.txt; echo new > new.txt; echo t > scratch.txt; rm scratch.txt");
+    expect(res.status).toBe(0);
+
+    const files = Object.fromEntries(
+      (readJson(cwd, "activity.json").files as any[]).map((f) => [path.relative(cwd, f.path), f])
+    );
+    expect(files["existing.txt"]).toMatchObject({ created: false, writes: 1 });
+    expect(files["existing.txt"].maybeCreated).toBeUndefined();
+    // Removed again: nothing left to tell whether it was there before
+    expect(files["scratch.txt"]).toMatchObject({ created: false, maybeCreated: true, deleted: true });
+    if (fs.statSync(path.join(cwd, "new.txt")).birthtimeMs > 0) {
+      expect(files["new.txt"]).toMatchObject({ created: true });
+    } else {
+      expect(files["new.txt"]).toMatchObject({ created: false, maybeCreated: true });
+    }
+  });
 });

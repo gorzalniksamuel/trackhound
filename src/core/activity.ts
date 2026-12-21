@@ -3,6 +3,7 @@
  * Condenses the raw trace events into what a reviewer needs to know.
  */
 
+import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
 import { TraceEvent } from "../recorders/syscall-tracer.js";
@@ -23,7 +24,14 @@ export interface FileActivity {
   zone: Zone;
   reads: number;
   writes: number;
+  /** The run made this file: it was not there before */
   created: boolean;
+  /**
+   * First opened with "create if missing", and nothing could establish
+   * whether it was there before (it is gone again, was replaced later, or the
+   * file system keeps no creation time).
+   */
+  maybeCreated?: true;
   deleted: boolean;
   /** An (empty) directory that was removed; never opened for writing */
   emptyDirRemoved?: boolean;
@@ -199,12 +207,16 @@ export class ActivityCollector {
   private rootPid?: number;
   private rootExit?: { ts: number; code?: number; signal?: string };
   private background: Array<{ program: string; pid: number; seconds: number }> = [];
+  private runStart?: number;
+  /** Possibly created files that are still the file that first open made */
+  private settleable = new Set<string>();
 
   constructor(private ctx: ZoneContext) {}
 
   add(event: TraceEvent): void {
     // strace starts the agent first: the first process seen is the agent
     if (this.rootPid === undefined) this.rootPid = event.pid;
+    this.runStart ??= event.ts;
 
     switch (event.kind) {
       case "exec": {
@@ -226,9 +238,15 @@ export class ActivityCollector {
         if (event.write) file.writes++;
         // A file opened read+write is counted as read too; write-only is not
         if (event.read) file.reads++;
-        // First touch was a creating open; the git diff is the authority on
-        // whether the file really is new.
-        if (firstSeen && event.create) file.created = true;
+        // A creating open only proves the file is new when it would have
+        // failed on an existing one; otherwise settleCreated() decides.
+        if (firstSeen && event.create) {
+          if (event.exclusive) file.created = true;
+          else {
+            file.maybeCreated = true;
+            this.settleable.add(event.path);
+          }
+        }
         file.deleted = false;
         break;
       }
@@ -237,12 +255,16 @@ export class ActivityCollector {
         if (zone === "device") break;
         const removed = this.file(event.path, zone, event.setup);
         removed.deleted = true;
+        this.settleable.delete(event.path);
         if (event.dir && removed.writes === 0) removed.emptyDirRemoved = true;
         break;
       }
       case "rename": {
         const fromZone = classify(event.from, this.ctx);
         const toZone = classify(event.to, this.ctx);
+        // Either way the path no longer holds the file that was first opened
+        this.settleable.delete(event.from);
+        this.settleable.delete(event.to);
         if (fromZone !== "device") this.file(event.from, fromZone, event.setup).deleted = true;
         if (toZone !== "device") {
           const target = this.file(event.to, toZone, event.setup);
@@ -335,6 +357,11 @@ export class ActivityCollector {
     };
   }
 
+  /** The files settleCreated() can still decide, and when the run began. */
+  unsettled(): Unsettled {
+    return { runStart: this.runStart ?? 0, paths: [...this.settleable].sort() };
+  }
+
   private file(filePath: string, zone: Zone, setup?: boolean): FileActivity {
     let entry = this.files.get(filePath);
     if (!entry) {
@@ -347,6 +374,37 @@ export class ActivityCollector {
     }
     return entry;
   }
+}
+
+export interface Unsettled {
+  /** Time of the first traced call, in seconds since the epoch */
+  runStart: number;
+  paths: string[];
+}
+
+// The kernel stamps a new file from a clock that lags by up to a timer tick
+const BIRTH_SLACK_SECONDS = 0.05;
+
+/**
+ * Decides `maybeCreated` from the creation time the file system keeps for
+ * each file: one made after the run began was created by it, an older one
+ * was only written. Run this right after the run, before anything else
+ * touches the files. Where there is no answer the flag stays.
+ */
+export async function settleCreated(files: FileActivity[], unsettled: Unsettled): Promise<void> {
+  const open = new Set(unsettled.paths);
+  await Promise.all(files.map(async (f) => {
+    if (!f.maybeCreated || !open.has(f.path)) return;
+    let born: number;
+    try {
+      born = (await fs.lstat(f.path)).birthtimeMs / 1000;
+    } catch {
+      return; // gone, or not readable
+    }
+    if (!(born > 0)) return; // this file system records no creation time
+    delete f.maybeCreated;
+    f.created = born >= unsettled.runStart - BIRTH_SLACK_SECONDS;
+  }));
 }
 
 /** Writes that left both the repository and the usual scratch areas. */
