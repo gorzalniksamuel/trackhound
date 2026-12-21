@@ -47,21 +47,52 @@ export async function snapshotTree(cwd: string): Promise<string | null> {
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "trackhound-index-"));
   const tmpIndex = path.join(tmpDir, "index");
+  const tmpExcludes = path.join(tmpDir, "excludes");
   try {
     // Start from the real index so unchanged files are not re-hashed
     try {
       const realIndex = (await git(cwd, ["rev-parse", "--git-path", "index"])).trim();
-      await fs.copyFile(path.resolve(cwd, realIndex), tmpIndex);
+      const source = path.resolve(cwd, realIndex);
+      await fs.copyFile(source, tmpIndex);
+      // git re-checks the content of files changed in the same second the
+      // index was written; a copy with a fresh timestamp would hide those
+      const { atime, mtime } = await fs.stat(source);
+      await fs.utimes(tmpIndex, atime, mtime);
     } catch {
       // No index yet (fresh repo): start empty
     }
+
+    // Trackhound's own records stay out of the snapshot through an ignore
+    // rule added to the user's global ones. (Naming the directory as an
+    // excluded path makes `git add` fail once the repository ignores it.)
+    await fs.writeFile(tmpExcludes, (await globalExcludes(cwd)) + "\n.trackhound/\n");
+
     const env = { GIT_INDEX_FILE: tmpIndex };
-    await git(cwd, ["add", "-A", "--", ".", ":(exclude).trackhound"], env);
+    await git(cwd, ["-c", `core.excludesFile=${tmpExcludes}`, "add", "-A", "--", "."], env);
     return (await git(cwd, ["write-tree"], env)).trim();
   } catch {
     return null;
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** The user's global ignore rules, as git itself would find them. */
+async function globalExcludes(cwd: string): Promise<string> {
+  let file: string;
+  try {
+    file = (await git(cwd, ["config", "--path", "--get", "core.excludesFile"])).trim();
+  } catch {
+    file = "";
+  }
+  if (!file) {
+    const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    file = path.join(configHome, "git", "ignore");
+  }
+  try {
+    return await fs.readFile(file, "utf-8");
+  } catch {
+    return "";
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "trackhound",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Sniff out what your AI agent is doing - know exactly what your AI agent did",
   "type": "module",
   "main": "dist/index.js",

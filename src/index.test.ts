@@ -56,6 +56,52 @@ describe("trackhound cli", () => {
     expect(res.stdout.trim()).toBe(PKG_VERSION);
   });
 
+  it("records the changes when .trackhound is listed in .gitignore", () => {
+    git(cwd, "init", "-q");
+    fs.writeFileSync(path.join(cwd, ".gitignore"), ".trackhound/\n");
+    fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
+    git(cwd, "add", "-A");
+    git(cwd, "commit", "-qm", "init");
+
+    const res = th(cwd, "run", "--no-trace", "--", process.execPath, "-e", 'require("fs").writeFileSync("a.txt", "two\\n")');
+
+    expect(res.status).toBe(0);
+    expect(readJson(cwd, "manifest.json").coverage.gitSnapshot).toBe(true);
+    expect(readJson(cwd, "changes.json")).toEqual([{ status: "modified", path: "a.txt" }]);
+  });
+
+  it("keeps the user's global ignore file out of the snapshot", () => {
+    const config = path.join(cwd, "..", path.basename(cwd) + "-config");
+    fs.mkdirSync(path.join(config, "git"), { recursive: true });
+    fs.writeFileSync(path.join(config, "git", "ignore"), "*.log\n");
+    try {
+      git(cwd, "init", "-q");
+      const res = spawnSync(process.execPath, [CLI, "run", "--no-trace", "--", process.execPath, "-e",
+        'require("fs").writeFileSync("debug.log", "x"); require("fs").writeFileSync("b.txt", "x")'],
+        { cwd, encoding: "utf-8", env: { ...process.env, XDG_CONFIG_HOME: config } });
+
+      expect(res.status).toBe(0);
+      expect(readJson(cwd, "changes.json")).toEqual([{ status: "added", path: "b.txt" }]);
+    } finally {
+      fs.rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it("says the snapshot failed, not that there is no repository, when git cannot read a file", () => {
+    if (process.getuid?.() === 0) return; // root reads everything
+    git(cwd, "init", "-q");
+    fs.writeFileSync(path.join(cwd, "locked.txt"), "x");
+    fs.chmodSync(path.join(cwd, "locked.txt"), 0o000);
+
+    const res = th(cwd, "run", "--no-trace", "--", process.execPath, "-e", "1");
+
+    expect(res.status).toBe(0);
+    const notes = readJson(cwd, "manifest.json").coverage.notes.join(" ");
+    expect(notes).toContain("snapshot of the working tree failed");
+    expect(notes).not.toContain("Not a git repository");
+    expect(res.stdout).not.toContain("not a git repository");
+  });
+
   it("passes quoted arguments to the agent unchanged", () => {
     const res = th(cwd, "run", "--", process.execPath, "-e", 'console.log("hello  (world)")');
     expect(res.stdout).toContain("hello  (world)");
