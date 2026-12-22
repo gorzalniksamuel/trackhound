@@ -15,6 +15,7 @@ import { centralRunsDir } from "../core/paths.js";
 import { detectAgent } from "../agents/profiles.js";
 import { eventSeries, matchesEvent, EventFilter, EventLike } from "./filters.js";
 import type { Activity, FileChange, RunManifest, RunSummary, ToolCall } from "../types/index.js";
+import type { Message } from "../agents/transcripts.js";
 
 export interface RunListItem {
   id: string;
@@ -54,6 +55,8 @@ export interface RunDetail extends RunListItem {
   activity?: Activity | null;
   changes?: FileChange[] | null;
   toolCalls?: ToolCall[] | null;
+  /** What was asked and answered, from the agent's session log */
+  conversation?: Message[] | null;
   timeline?: Timeline;
   live?: LiveActivity;
   hasPatch?: boolean;
@@ -268,6 +271,7 @@ export async function loadRun(dirs: string[], id: string): Promise<RunDetail | n
     activity: await readJson<Activity>(path.join(dir, "activity.json")),
     changes: await readJson<FileChange[]>(path.join(dir, "changes.json")),
     toolCalls: await readJson<ToolCall[]>(path.join(dir, "tools.json")),
+    conversation: await readJson<Message[]>(path.join(dir, "conversation.json")),
     timeline: await buildTimeline(path.join(dir, "events.jsonl")),
     hasPatch: await fs.stat(path.join(dir, "changes.patch")).then((s) => s.size > 0, () => false),
   };

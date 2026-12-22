@@ -120,6 +120,20 @@ pre.patch .a { background: var(--add); } pre.patch .d { background: var(--del); 
 .listfilters input[type=search] { width: 100%; }
 .listfilters .row { display: flex; gap: 6px; } .listfilters select { flex: 1; min-width: 0; }
 .listfilters .count { font-size: 12px; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; }
+.listfilters .count { flex-wrap: wrap; gap: 2px 10px; }
+.listfilters .count .exports { flex-basis: 100%; display: flex; gap: 10px; flex-wrap: wrap; }
+.listfilters .count a { color: var(--s1); text-decoration: none; }
+.listfilters .count a:hover { text-decoration: underline; }
+.downloads { display: flex; gap: 8px; flex-wrap: wrap; margin: -6px 0 16px; }
+.downloads a { font-size: 12.5px; padding: 3px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--text); text-decoration: none; }
+.downloads a:hover { border-color: var(--text-2); }
+.story { display: grid; grid-template-columns: 88px 84px minmax(0, 1fr); gap: 2px 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+.story:first-child { border-top: 0; }
+.story .who { font-weight: 600; }
+.story .said { white-space: pre-wrap; word-break: break-word; }
+.story.reply .said { color: var(--text-2); }
+.story .did { grid-column: 3; color: var(--text-2); font-size: 12.5px; word-break: break-word; }
+.story .did .mono { color: var(--text); }
 .listfilters input[type=datetime-local] { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); }
 .day { padding: 6px 12px 4px; font-size: 11.5px; font-weight: 600; color: var(--text-2); background: var(--page); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
 .top .nav { font: inherit; font-size: 12.5px; padding: 4px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--text); cursor: pointer; white-space: nowrap; display: inline-flex; gap: 7px; align-items: center; }
@@ -181,7 +195,7 @@ var state = {
   run: null, redraws: [], view: "runs", system: null, systemKey: "", saving: "", saveError: ""
 };
 function freshRunState() {
-  return { q: "", fileZone: "", fileMode: "written", fileSort: "writes", netScope: "", kinds: {}, from: null, to: null, events: null, eventsKey: "", loading: false };
+  return { q: "", fileZone: "", fileMode: "written", fileSort: "writes", fileInternal: "", cmdScope: "", netScope: "", kinds: {}, from: null, to: null, events: null, eventsKey: "", loading: false };
 }
 state.run = freshRunState();
 
@@ -307,6 +321,18 @@ function renderList() {
   if (count) {
     count.replaceChildren(el("span", { text: countText(shown.length, state.runs.length, "run(s)") }));
     if (listIsFiltered()) count.appendChild(el("button", { class: "link", text: "Clear filters", onclick: function () { state.list = emptyList(); state.facetKey = ""; renderListFilters(); renderList(); } }));
+    if (shown.length) {
+      // The server filters again with the same values, so the file holds the runs listed here
+      var w = listWindow(), query = [];
+      ["q", "risk", "agent", "repo", "flag"].forEach(function (k) { if (state.list[k]) query.push(k + "=" + encodeURIComponent(state.list[k])); });
+      if (w.from) query.push("from=" + w.from);
+      if (w.to) query.push("to=" + w.to);
+      var listUrl = "/api/export" + (query.length ? "?" + query.join("&") : "");
+      count.appendChild(el("span", { class: "exports" }, [
+        el("a", { href: listUrl, download: "", text: "Export these " + num(shown.length) + " runs" }),
+        shown.length <= 200 ? el("a", { href: listUrl + (query.length ? "&" : "?") + "full=1", download: "", text: "with full records" }) : null
+      ]));
+    }
   }
   list.replaceChildren();
   if (state.runs.length === 0) { list.appendChild(el("div", { class: "empty", text: "No runs recorded yet." })); return; }
@@ -487,26 +513,95 @@ function coverageCard(m) {
   return card("What this record covers", body);
 }
 
-function toolCallsCard(calls) {
-  return liveCard("Tool calls reported by the agent", null, function (host) {
-    var rows = calls.filter(function (c) { return matches(c.tool + " " + (c.detail || "") + " " + (c.decision || ""), state.run.q); });
-    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table(
-      [{ label: "Time", fit: true }, { label: "Tool", fit: true }, { label: "What" }, { label: "Approval" }],
-      rows.map(function (c) {
-        return row([{ class: "muted fit", text: c.ts ? clock(c.ts) : "" }, { class: "fit", node: el("span", null, [c.tool, c.subagent ? el("span", { class: "tag", style: "margin-left:6px", text: "sub-agent" }) : null, c.failed ? el("span", { class: "tag bad", style: "margin-left:6px", text: "failed" }) : null]) }, { class: "detail mono", text: c.detail }, { class: "muted", text: (c.decision || "") + (c.sandboxed ? " · sandboxed" : "") }]);
-      })
-    )]) : nothing("No tool call matches the filter."));
-    return countText(rows.length, calls.length, "call(s)");
+/* Who touched something: the agent's own process, or the commands it started, by number. */
+function byText(activity, by) {
+  if (!by || !by.length) return "";
+  var runs = activity.commandRuns || [];
+  return by.slice(0, 3).map(function (id) {
+    if (id === 0) return "agent";
+    var run = runs[id - 1];
+    return "#" + id + (run ? " " + clip(commandLine(run.argv), 28).replace(/ … \(.*$/, "…") : "");
+  }).join(", ") + (by.length > 3 ? " +" + (by.length - 3) : "");
+}
+
+function commandResult(run) {
+  var bad = run.exit && (run.exit.signal || run.exit.code !== 0);
+  return el("span", { class: bad ? "tag bad" : "muted", text: runSummaryLine(run) });
+}
+
+/* What was asked, what the agent called, what each call started, and what it answered. */
+function storyCard(run) {
+  var story = storyOf(run.conversation, run.toolCalls, run.activity ? run.activity.commandRuns : null);
+  if (!story.length) return null;
+  function textOf(item) {
+    if (item.kind === "prompt" || item.kind === "reply") return item.text || "";
+    if (item.kind === "command") return commandLine(item.run.argv);
+    return item.call.tool + " " + (item.call.detail || "") + " " + (item.commands || []).map(function (c) { return commandLine(c.argv); }).join(" ");
+  }
+  function commandLineOf(c) {
+    // A long wrapper line says less than the programs it ran
+    var line = commandLine(c.argv);
+    var what = line.length > 140 && c.programs && c.programs.length ? "ran " + c.programs.join(", ") : line;
+    return el("div", { class: "did" }, ["↳ #" + c.id + " ", el("span", { class: "mono", text: what }), " ", commandResult(c)]);
+  }
+  return liveCard("What happened", null, function (host) {
+    var rows = story.filter(function (item) { return matches(textOf(item), state.run.q); });
+    var shown = rows.slice(0, 400);
+    host.replaceChildren(
+      el("div", { class: "muted", style: "margin-bottom:6px", text: rows.length > shown.length ? "First " + shown.length + " shown. The export has all of them." : "" }),
+      rows.length ? el("div", { class: "scroll" }, shown.map(function (item) {
+        var time = el("span", { class: "muted", text: item.ts ? clock(item.ts) : "" });
+        if (item.kind === "prompt" || item.kind === "reply") {
+          return el("div", { class: "story " + item.kind }, [time, el("span", { class: "who", text: item.kind === "prompt" ? (item.subagent ? "To sub-agent" : "Asked") : (item.subagent ? "Sub-agent" : "Agent") }), el("div", { class: "said", text: clip(item.text || "", 1500) })]);
+        }
+        if (item.kind === "command") {
+          return el("div", { class: "story" }, [time, el("span", { class: "who", text: "#" + item.run.id }), el("div", null, [el("span", { class: "mono", text: clip(commandLine(item.run.argv), 300) }), " ", commandResult(item.run)])]);
+        }
+        var c = item.call;
+        return el("div", { class: "story" }, [time, el("span", null, [el("span", { class: "tag", text: c.tool })]), el("div", null, [
+          el("span", { class: "mono", text: clip(c.detail || "", 300) }),
+          c.subagent ? el("span", { class: "tag", style: "margin-left:6px", text: "sub-agent" }) : null,
+          c.failed ? el("span", { class: "tag bad", style: "margin-left:6px", text: "failed" }) : null,
+          c.sandboxed ? el("span", { class: "tag ok", style: "margin-left:6px", text: "sandboxed" }) : null,
+          c.decision ? el("span", { class: "muted", style: "margin-left:8px;font-size:12.5px", text: c.decision }) : null
+        ])].concat((item.commands || []).map(commandLineOf)));
+      })) : nothing("Nothing matches the filter.")
+    );
+    return countText(rows.length, story.length, "step(s)");
   });
 }
 
 function commandsCard(activity) {
-  return liveCard("Commands", null, function (host) {
-    var rows = filterCommands(activity.commands.slice(), state.run.q);
-    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Runs", num: true }, { label: "Command" }], rows.map(function (c) {
-      return row([{ class: "num", text: num(c.count) }, { class: "detail mono", text: clip(commandLine(c.argv), 400) }]);
-    }))]) : nothing(activity.commands.length ? "No command matches the filter." : "No commands were run."));
-    return countText(rows.length, activity.commands.length, "distinct");
+  var runs = activity.commandRuns || [];
+  var told = runs.some(function (r) { return r.origin; });
+  if (!state.run.cmdScope) state.run.cmdScope = !runs.length ? "programs" : told && runs.some(function (r) { return r.origin === "tool"; }) ? "tool" : "all";
+  var controls = runs.length ? el("div", { class: "controls" }, [
+    el("select", { "aria-label": "Which commands", onchange: function (e) { state.run.cmdScope = e.target.value; redrawAll(); } }, [
+      told ? option("tool", "Asked for by the model", state.run.cmdScope) : null,
+      told ? option("agent", "Started by the agent on its own", state.run.cmdScope) : null,
+      option("all", "All commands the agent started", state.run.cmdScope),
+      option("programs", "Every program started, counted", state.run.cmdScope)
+    ])
+  ]) : null;
+  return liveCard("Commands", controls, function (host) {
+    if (state.run.cmdScope === "programs") {
+      var rows = filterCommands(activity.commands.slice(), state.run.q);
+      host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Runs", num: true }, { label: "Command" }], rows.map(function (c) {
+        return row([{ class: "num", text: num(c.count) }, { class: "detail mono", text: clip(commandLine(c.argv), 400) }]);
+      }))]) : nothing(activity.commands.length ? "No command matches the filter." : "No commands were run."));
+      return countText(rows.length, activity.commands.length, "distinct");
+    }
+    var scope = state.run.cmdScope;
+    var mine = runs.filter(function (r) { return scope === "all" || r.origin === scope; });
+    var list = mine.filter(function (r) { return matches(commandLine(r.argv) + " " + (r.programs || []).join(" ") + " " + (r.endpoints || []).join(" "), state.run.q); });
+    host.replaceChildren(list.length ? el("div", { class: "scroll" }, [table([{ label: "#", num: true }, { label: "Started", fit: true }, { label: "Command" }, { label: "Result" }], list.slice(0, 500).map(function (r) {
+      return row([{ class: "num", text: r.id }, { class: "muted fit", text: clock(r.startedAt) }, { class: "detail mono", text: clip(commandLine(r.argv), 300) }, { node: el("div", null, [
+        commandResult(r),
+        r.programs && r.programs.length > 1 ? el("div", { class: "muted", style: "font-size:12px", text: "ran " + r.programs.join(", ") }) : null,
+        r.endpoints && r.endpoints.length ? el("div", { class: "muted", style: "font-size:12px", text: "connected to " + r.endpoints.join(", ") }) : null
+      ]) }]);
+    }))]) : nothing(mine.length ? "No command matches the filter." : scope === "tool" ? "The model asked for no commands." : "None."));
+    return countText(list.length, runs.length, "command(s)");
   });
 }
 
@@ -518,8 +613,8 @@ function networkCard(activity) {
   ]);
   return liveCard("Network", controls, function (host) {
     var rows = filterNetwork(activity.network.slice(), { q: state.run.q, scope: state.run.netScope });
-    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Endpoint" }, { label: "" }, { label: "Connections", num: true }], rows.map(function (n) {
-      return row([{ class: "detail mono", text: n.address + (n.port !== undefined ? ":" + n.port : "") }, { node: el("span", { class: "tag " + (n.daemon ? "bad" : ""), text: n.daemon ? "daemon: " + n.daemon : n.local ? "local" : "remote" }) }, { class: "num", text: num(n.count) }]);
+    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Endpoint" }, { label: "" }, { label: "By" }, { label: "Connections", num: true }], rows.map(function (n) {
+      return row([{ class: "detail mono", text: n.address + (n.port !== undefined ? ":" + n.port : "") }, { node: el("span", { class: "tag " + (n.daemon ? "bad" : ""), text: n.daemon ? "daemon: " + n.daemon : n.local ? "local" : "remote" }) }, { class: "muted", text: byText(activity, n.by) }, { class: "num", text: num(n.count) }]);
     }))]) : nothing(activity.network.length ? "No endpoint matches the filter." : "No connections were made."));
     return countText(rows.length, activity.network.length, "endpoint(s)");
   });
@@ -536,17 +631,21 @@ function filesCard(activity) {
       option("possibly", "Possibly created", state.run.fileMode), option("deleted", "Deleted", state.run.fileMode)
     ]),
     el("select", { "aria-label": "Location", onchange: set("fileZone") }, [option("", "Everywhere", state.run.fileZone)].concat(Object.keys(zones).sort().map(function (z) { return option(z, z, state.run.fileZone); }))),
+    activity.files.some(function (f) { return f.internal; }) ? el("select", { "aria-label": "Agent housekeeping", onchange: set("fileInternal") }, [
+      option("", "Agent housekeeping hidden", state.run.fileInternal), option("show", "With agent housekeeping", state.run.fileInternal), option("only", "Only agent housekeeping", state.run.fileInternal)
+    ]) : null,
     el("select", { "aria-label": "Order", onchange: set("fileSort") }, [option("writes", "Most written first", state.run.fileSort), option("reads", "Most read first", state.run.fileSort), option("path", "By path", state.run.fileSort)])
   ]);
   return liveCard("Files", controls, function (host) {
-    var rows = filterFiles(activity.files.slice(), { q: state.run.q, zone: state.run.fileZone, mode: state.run.fileMode, sort: state.run.fileSort });
+    var rows = filterFiles(activity.files.slice(), { q: state.run.q, zone: state.run.fileZone, mode: state.run.fileMode, sort: state.run.fileSort, internal: state.run.fileInternal });
     var shown = rows.slice(0, 300);
+    var hidden = state.run.fileInternal ? 0 : activity.files.filter(function (f) { return f.internal; }).length;
     host.replaceChildren(
-      el("div", { class: "muted", style: "margin-bottom:6px", text: (rows.length > shown.length ? "First " + shown.length + " shown. " : "") + (activity.systemFilesRead ? "Plus " + num(activity.systemFilesRead) + " system files read (counted only)." : "") }),
+      el("div", { class: "muted", style: "margin-bottom:6px", text: (rows.length > shown.length ? "First " + shown.length + " shown. " : "") + (hidden ? num(hidden) + " files of the agent's own housekeeping (its state, what its helpers load and cache) are left out. " : "") + (activity.systemFilesRead ? "Plus " + num(activity.systemFilesRead) + " system files read (counted only)." : "") }),
       rows.length ? el("div", { class: "scroll" }, [table(
-        [{ label: "Path" }, { label: "Where" }, { label: "Reads", num: true }, { label: "Writes", num: true }, { label: "" }],
+        [{ label: "Path" }, { label: "Where" }, { label: "By" }, { label: "Reads", num: true }, { label: "Writes", num: true }, { label: "" }],
         shown.map(function (f) {
-          return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag" + (f.zone === "repo" || f.zone === "temp" || f.zone === "cache" || f.zone === "agent" ? "" : f.writes > 0 ? " bad" : ""), text: f.zone }) }, { class: "num", text: num(f.reads) }, { class: "num", text: num(f.writes) }, { class: "muted", text: fileMarks(f).join(", ") }]);
+          return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag" + (f.zone === "repo" || f.zone === "temp" || f.zone === "cache" || f.zone === "agent" ? "" : f.writes > 0 ? " bad" : ""), text: f.zone }) }, { class: "muted", text: byText(activity, f.by) }, { class: "num", text: num(f.reads) }, { class: "num", text: num(f.writes) }, { class: "muted", text: fileMarks(f).join(", ") }]);
         })
       )]) : nothing("No file matches the filter.")
     );
@@ -641,14 +740,28 @@ function eventsCard(run) {
 }
 
 /* ---------- detail ---------- */
+function sessionNote(m) {
+  var session = m.agent.session;
+  if (!session) return "";
+  var u = session.usage;
+  return (session.settings && session.settings.model ? " · " + session.settings.model : "") +
+    (u ? " · " + num(u.input + u.cacheRead + u.cacheWrite) + " tokens in, " + num(u.output) + " out" : "");
+}
+
 function renderFinished(run) {
   var m = run.manifest, s = m.summary, a = run.activity;
   var out = [];
   out.push(el("div", { style: "display:flex;gap:12px;align-items:center;flex-wrap:wrap" }, [el("h2", { text: m.agent.name + (m.run.name ? " · " + m.run.name : "") }), riskBadge(run), m.run.exitCode !== 0 ? el("span", { class: "tag bad", text: "exit code " + m.run.exitCode }) : el("span", { class: "tag ok", text: "exit code 0" })]));
-  out.push(el("div", { class: "sub", text: new Date(m.run.timestamp).toLocaleString() + " · ran for " + duration(m.run.durationMs) + " · in " + m.repo.root }));
+  out.push(el("div", { class: "sub", text: new Date(m.run.timestamp).toLocaleString() + " · ran for " + duration(m.run.durationMs) + " · in " + m.repo.root + sessionNote(m) }));
   out.push(el("div", { class: "cmd", text: commandLine(m.agent.command) }));
+  var exportUrl = "/api/runs/" + encodeURIComponent(run.id);
+  out.push(el("div", { class: "downloads" }, [
+    el("a", { href: exportUrl + "/export?format=md", download: "", title: "The whole record as one document a language model can read", text: "Download for an LLM (Markdown)" }),
+    el("a", { href: exportUrl + "/export?format=json", download: "", text: "Download JSON" })
+  ]));
 
   out.push(el("div", { class: "tiles" }, [
+    s.prompts !== undefined ? tile("Prompts", s.prompts) : null,
     tile("Files changed in repo", s.filesChanged),
     tile("Commands run", s.commandsRun),
     s.toolCalls !== undefined ? tile("Tool calls reported", s.toolCalls) : null,
@@ -674,7 +787,7 @@ function renderFinished(run) {
     if (sensitive.length) findings.push(card("Instructions, settings and startup files written (" + sensitive.length + ")", [table([{ label: "Path" }, { label: "Why it matters" }, { label: "" }], sensitive.map(function (x) {
       return row([{ class: "path", text: x.path }, sensitiveLabel(x.category), { class: "muted", text: changed[x.path] ? changed[x.path] + " in the repository, see the diff below" : "" }]);
     }))]));
-    if (a.secrets && a.secrets.length) findings.push(card("Secrets touched (" + a.secrets.length + ")", [table([{ label: "Path" }, { label: "Kind" }, { label: "Access" }], a.secrets.map(function (x) { return row([{ class: "path", text: x.path }, x.category, x.access]); }))]));
+    if (a.secrets && a.secrets.length) findings.push(card("Secrets touched (" + a.secrets.length + ")", [table([{ label: "Path" }, { label: "Kind" }, { label: "Access" }, { label: "By" }], a.secrets.map(function (x) { return row([{ class: "path", text: x.path }, x.category, x.access, { class: "muted", text: byText(a, x.by) }]); }))]));
     if (outside.length) findings.push(card("Written outside the repository (" + outside.length + ")", [el("div", { class: "scroll" }, [table([{ label: "Path" }, { label: "Where" }, { label: "Writes", num: true }, { label: "" }], outside.map(function (f) {
       return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag bad", text: f.zone }) }, { class: "num", text: num(f.writes) }, { class: "muted", text: fileMarks(f).join(", ") }]);
     }))])]));
@@ -694,10 +807,11 @@ function renderFinished(run) {
     filterNote
   ]));
 
+  var story = storyCard(run);
+  if (story) out.push(story);
   var events = a ? eventsCard(run) : null;
   if (a) out.push(card("Activity over time", [timelineChart(run.timeline, function () { redrawAll(); events.scrollIntoView({ behavior: "smooth", block: "nearest" }); })]));
   if (events) out.push(events);
-  if (run.toolCalls && run.toolCalls.length) out.push(toolCallsCard(run.toolCalls));
   out.push(changesCard(run));
 
   if (a) {
@@ -769,7 +883,7 @@ function renderSettings() {
         : el("span", { class: "tag bad", text: "not recorded" });
       return row([{ class: "mono", text: x.agent }, { class: "num", text: x.pid }, { class: "path", text: x.cwd || "" }, when(x.startedAt), { node: mark }]);
     }))]) : nothing("No agent is running."),
-    open ? el("div", { class: "note", text: open + " session(s) were started before recording was on, or outside it. A running session cannot be picked up: it is recorded from its next start." }) : null
+    open ? el("div", { class: "note" }, [open + " session(s) were started before recording was on, or outside it. They are recorded from their next start. To record them from now on without restarting them, run this once in a terminal: ", el("code", { class: "mono", text: sys.attachCommand }), " (an attached session runs somewhat slower until it ends)."]) : null
   ]));
 
   var keep = [0, 7, 30, 90, 180, 365];

@@ -229,7 +229,8 @@ describe("trackhound cli", () => {
     expect(commands).toContain("cat .env");
 
     // the secret: written by the agent, read by a grandchild
-    expect(activity.secrets).toEqual([{ path: path.join(cwd, ".env"), category: "env", access: "read+write" }]);
+    expect(activity.secrets).toMatchObject([{ path: path.join(cwd, ".env"), category: "env", access: "read+write" }]);
+    expect(activity.secrets[0].by.length).toBeGreaterThan(0);
 
     // the write outside the repository
     const stray = activity.files.find((f: any) => f.path === outside);

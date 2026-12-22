@@ -15,15 +15,17 @@ import { VERSION } from "./version.js";
 import { createDashboardServer } from "./dashboard/server.js";
 import { knownRepos } from "./core/registry.js";
 import { spawn } from "child_process";
-import { fstatSync, writeSync } from "fs";
+import { closeSync, fstatSync, openSync, writeSync } from "fs";
+import * as os from "os";
 import { constants as osConstants } from "os";
 import { fileURLToPath } from "url";
 import { centralRunsDir, shimDir } from "./core/paths.js";
 import { enableAgent, disableAgent, wrappedAgents, agentStatus, addToProfile, removeFromProfile, profileReady } from "./core/shims.js";
-import { listSessions } from "./core/sessions.js";
+import { descendants, listSessions } from "./core/sessions.js";
+import { AGENT_PROFILES } from "./agents/profiles.js";
 import { loadConfig, saveConfig } from "./core/config.js";
 import { installService } from "./core/service.js";
-import { detectTracer } from "./recorders/syscall-tracer.js";
+import { attachArgv, detectTracer } from "./recorders/syscall-tracer.js";
 import type { AddressInfo } from "net";
 
 const program = new Command();
@@ -94,6 +96,100 @@ program
       tellForeground(1);
       process.exit(1);
     }
+  });
+
+program
+  .command("attach")
+  .description("Record sessions that are already running, from now until they end (usually needs sudo)")
+  .argument("[pids...]", "Process ids of the sessions")
+  .option("--all", "Every agent session that is not recorded yet")
+  .option("--agent <name>", "With --all: only sessions of this agent, such as claude")
+  .action(async (pidArgs: string[], options: { all?: boolean; agent?: string }) => {
+    if (process.platform !== "linux") {
+      console.error(chalk.red("Attaching to a running session works on Linux only."));
+      process.exit(1);
+    }
+    const tracer = detectTracer();
+    if (!tracer) {
+      console.error(chalk.red("strace is not installed or may not trace here (for example: sudo apt install strace)."));
+      process.exit(1);
+    }
+    const names = [...new Set([...AGENT_PROFILES.flatMap((p) => p.binaries), ...(await wrappedAgents())])];
+    const sessions = await listSessions(names);
+    // With sudo, "every session" means those of the person who called it
+    const caller = process.env.SUDO_UID ? Number(process.env.SUDO_UID) : process.getuid?.();
+    const ownerOf = async (pid: number) => (await fs.stat(`/proc/${pid}`).catch(() => null))?.uid;
+
+    const targets: Array<{ pid: number; agent?: string; recorded: boolean }> = [];
+    if (options.all) {
+      for (const s of sessions) {
+        if (options.agent && s.agent !== options.agent) continue;
+        if (process.getuid?.() === 0 && !process.env.SUDO_UID) targets.push(s);
+        else if ((await ownerOf(s.pid)) === caller) targets.push(s);
+      }
+    }
+    for (const arg of pidArgs) {
+      const pid = Number(arg);
+      if (!Number.isInteger(pid) || pid <= 0 || (await ownerOf(pid)) === undefined) {
+        console.error(chalk.red(`No such process: ${arg}`));
+        process.exitCode = 1;
+        continue;
+      }
+      const known = sessions.find((s) => s.pid === pid);
+      targets.push(known ?? { pid, recorded: false });
+    }
+    if (!options.all && pidArgs.length === 0) {
+      console.error(chalk.red("Which session? Give process ids (see: trackhound agents) or --all."));
+      process.exit(1);
+    }
+
+    const open = targets.filter((t) => !t.recorded);
+    for (const t of targets.filter((t) => t.recorded)) console.log(chalk.gray(`${t.pid} is already being recorded`));
+    if (open.length === 0 && !process.exitCode && !targets.some((t) => t.recorded && pidArgs.includes(String(t.pid)))) {
+      console.log("Nothing to attach to: no agent session is running unrecorded.");
+    }
+
+    const refused: number[] = [];
+    for (const target of open) {
+      const outcome = await attachTo(target.pid, target.agent, tracer);
+      if (outcome.ok) console.log(chalk.green(`Recording ${target.agent ?? "process"} ${target.pid} from now on`) + chalk.gray(` (${outcome.cwd})`));
+      else if (outcome.denied) refused.push(target.pid);
+      else {
+        console.error(chalk.red(`Could not attach to ${target.pid}: ${outcome.reason}`));
+        process.exitCode = 1;
+      }
+    }
+    if (refused.length) {
+      console.error(chalk.red(`This system does not let you attach to running processes (${refused.join(", ")}).`));
+      console.error(`Run it once with more rights: sudo ${process.execPath} ${fileURLToPath(import.meta.url)} attach ${options.all ? `--all${options.agent ? ` --agent ${options.agent}` : ""}` : refused.join(" ")}`);
+      process.exitCode = 1;
+    }
+    if (open.length > refused.length) {
+      console.log(chalk.gray("An attached session runs somewhat slower until it ends. What it did before now is not recorded."));
+    }
+  });
+
+// The part of `attach` that keeps the record; started by it, as the session's owner
+program
+  .command("attach-record", { hidden: true })
+  .argument("<pid>")
+  .option("--agent <name>")
+  .action(async (pidArg: string, options: { agent?: string }) => {
+    const pid = Number(pidArg);
+    const argv = (await fs.readFile(`/proc/${pid}/cmdline`, "utf-8")).split("\0").filter(Boolean);
+    const profile = options.agent ? AGENT_PROFILES.find((p) => p.binaries.includes(options.agent!)) : undefined;
+    const trackhound = new Trackhound({ store: "central", quiet: true, attachedPid: pid, agent: profile?.name ?? options.agent });
+    await trackhound.recordAttached(argv, (traceLog) => new Promise<number | null>((resolve) => {
+      let answer = "";
+      process.stdin.on("data", (chunk) => {
+        answer += chunk;
+        const m = /^(tracer (\d+)|failed)$/m.exec(answer);
+        if (m) resolve(m[2] ? Number(m[2]) : null);
+      });
+      process.stdin.on("end", () => resolve(null));
+      process.stdout.write(`ready ${traceLog}\n`);
+    }));
+    process.exit(0);
   });
 
 program
@@ -346,6 +442,88 @@ function openInBrowser(url: string): void {
   } catch {
     console.error(chalk.yellow(`Could not open a browser; go to ${url}`));
   }
+}
+
+interface PasswdEntry { name: string; gid: number; home: string }
+
+async function passwdEntry(uid: number): Promise<PasswdEntry | null> {
+  const parse = (text: string) => {
+    for (const line of text.split("\n")) {
+      const f = line.split(":");
+      if (f.length >= 6 && Number(f[2]) === uid) return { name: f[0], gid: Number(f[3]), home: f[5] };
+    }
+    return null;
+  };
+  const local = parse(await fs.readFile("/etc/passwd", "utf-8").catch(() => ""));
+  if (local) return local;
+  const { spawnSync } = await import("child_process");
+  return parse(spawnSync("getent", ["passwd", String(uid)], { encoding: "utf-8" }).stdout ?? "");
+}
+
+/**
+ * Attach the tracer to one running session. The tracer runs with this
+ * process's rights; the part that keeps the record runs as the session's
+ * owner, so the record lands in the owner's history and nothing in the
+ * owner's files ends up belonging to root.
+ */
+async function attachTo(
+  pid: number,
+  agent: string | undefined,
+  tracer: NonNullable<ReturnType<typeof detectTracer>>
+): Promise<{ ok: true; cwd: string } | { ok: false; denied?: boolean; reason: string }> {
+  const owner = await fs.stat(`/proc/${pid}`).catch(() => null);
+  const cwd = await fs.readlink(`/proc/${pid}/cwd`).catch(() => null);
+  if (!owner) return { ok: false, reason: "it has ended" };
+  if (!cwd) return { ok: false, denied: true, reason: "not permitted" };
+
+  let identity: { uid?: number; gid?: number } = {};
+  let env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.getuid?.() === 0 && owner.uid !== 0) {
+    const entry = await passwdEntry(owner.uid);
+    if (!entry) return { ok: false, reason: `the user with id ${owner.uid} is unknown` };
+    identity = { uid: owner.uid, gid: entry.gid };
+    env = { PATH: process.env.PATH, HOME: entry.home, USER: entry.name, LOGNAME: entry.name, LANG: process.env.LANG };
+  }
+
+  const cli = fileURLToPath(import.meta.url);
+  const recorder = spawn(process.execPath, [cli, "attach-record", String(pid), ...(agent ? ["--agent", agent] : [])], {
+    cwd, env, ...identity, detached: true, stdio: ["pipe", "pipe", "ignore"],
+  });
+  const traceLog = await new Promise<string | null>((resolve) => {
+    let out = "";
+    recorder.stdout!.on("data", (chunk) => {
+      out += chunk;
+      const m = /^ready (.+)$/m.exec(out);
+      if (m) resolve(m[1]);
+    });
+    recorder.on("exit", () => resolve(null));
+    recorder.on("error", () => resolve(null));
+  });
+  if (!traceLog) return { ok: false, reason: "the record could not be started" };
+
+  const errFile = path.join(os.tmpdir(), `trackhound-attach-${process.pid}-${pid}.err`);
+  const errFd = openSync(errFile, "w");
+  const pids = [pid, ...(await descendants(pid))];
+  const strace = spawn(tracer.bin, attachArgv(tracer, traceLog, pids).slice(1), { detached: true, stdio: ["ignore", "ignore", errFd] });
+  closeSync(errFd);
+  const early = await new Promise<boolean>((resolve) => {
+    strace.on("exit", () => resolve(true));
+    strace.on("error", () => resolve(true));
+    setTimeout(() => resolve(false), 1200);
+  });
+  const said = await fs.readFile(errFile, "utf-8").catch(() => "");
+  await fs.rm(errFile, { force: true });
+
+  if (early || !strace.pid) {
+    recorder.stdin!.end("failed\n");
+    const denied = /not permitted|EPERM|ptrace_scope/i.test(said);
+    return { ok: false, denied, reason: said.trim().split("\n")[0] || "the tracer ended at once" };
+  }
+  recorder.stdin!.end(`tracer ${strace.pid}\n`);
+  recorder.stdout!.destroy();
+  recorder.unref();
+  strace.unref();
+  return { ok: true, cwd };
 }
 
 /** Tell the foreground half of an automatic run that the agent is done. */

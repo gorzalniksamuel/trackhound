@@ -121,6 +121,7 @@ describe("managing recording from the dashboard", () => {
     expect(system.store).toBe(central());
     expect(Array.isArray(system.sessions)).toBe(true);
     expect(system.pathReady).toBe(false);
+    expect(system.attachCommand).toBe(`sudo ${process.execPath} /opt/trackhound/cli.js attach --all`);
   });
 
   it("changes nothing unless it was started to manage", async () => {

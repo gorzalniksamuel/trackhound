@@ -36,6 +36,45 @@ export interface FileActivity {
   emptyDirRemoved?: boolean;
   /** Touched only while a sandbox was being constructed (mount points, device nodes) */
   setup?: boolean;
+  /** Who touched it: ids of `commandRuns`; 0 is the agent's own process */
+  by?: number[];
+  /**
+   * Housekeeping of the agent itself (its own state, what its helpers load
+   * and cache), not something done for the task. See attribute().
+   */
+  internal?: true;
+}
+
+/** One command the agent started itself, with everything that ran below it. */
+export interface CommandRun {
+  /** 1, 2, 3, … in the order they started */
+  id: number;
+  pid: number;
+  argv: string[];
+  path: string;
+  startedAt: string;
+  /** Missing while the command was still running when the trace ended */
+  durationMs?: number;
+  exit?: { code?: number; signal?: string };
+  /** Processes it consisted of, itself included */
+  processes: number;
+  /** Programs run below it, in the order first seen */
+  programs: string[];
+  filesWritten: number;
+  filesRead: number;
+  writesOutsideRepo: number;
+  /** Remote endpoints contacted, as address:port */
+  endpoints: string[];
+  /** Credential files opened */
+  secrets: string[];
+  /**
+   * "tool": the model asked for it through a tool call. "agent": the agent
+   * started it on its own (hooks, MCP servers, its own git and search
+   * calls). Missing when the agent kept no log to tell the two apart.
+   */
+  origin?: "tool" | "agent";
+  /** Index of that tool call in tools.json */
+  toolCall?: number;
 }
 
 export interface ListenerActivity {
@@ -66,16 +105,22 @@ export interface NetworkActivity {
   local: boolean;
   /** local socket of a daemon that can act outside the trace */
   daemon?: string;
+  by?: number[];
 }
 
 export interface SecretActivity {
   path: string;
   category: string;
   access: "read" | "write" | "read+write";
+  by?: number[];
 }
 
 export interface Activity {
   commands: CommandActivity[];
+  /** The commands the agent started itself, each with what ran below it */
+  commandRuns?: CommandRun[];
+  /** The agent's own credential files, opened by nobody but the agent itself */
+  ownCredentials?: string[];
   /** Every file touched, except reads of system files (counted only) */
   files: FileActivity[];
   systemFilesRead: number;
@@ -97,6 +142,8 @@ export interface ZoneContext {
   repo: string;
   home: string;
   tmp: string[];
+  /** Program names that are the agent itself (a launcher starting the real program) */
+  agentPrograms?: string[];
 }
 
 export function defaultZoneContext(repo: string): ZoneContext {
@@ -142,6 +189,9 @@ export function classify(file: string, ctx: ZoneContext): Zone {
   return "other";
 }
 
+/** Where agents keep the tokens they log in with */
+const AGENT_CREDENTIALS = /\/(\.claude\/\.credentials\.json|\.codex\/auth\.json|\.gemini\/(oauth_creds|credentials)\.json|\.local\/share\/opencode\/auth\.json|\.config\/github-copilot\/(hosts|apps)\.json)$/;
+
 /**
  * Category of a credential file, or null. Based on where the file is and
  * what it is called - only files that were really opened are ever checked.
@@ -151,6 +201,7 @@ export function secretCategory(file: string, ctx: ZoneContext): string | null {
   const zone = classify(file, ctx);
 
   if (file === "/etc/shadow" || file === "/etc/sudoers") return "system";
+  if (AGENT_CREDENTIALS.test(file) && isUnder(file, ctx.home)) return "agent-token";
   if (zone === "system" || zone === "device" || zone === "agent" || zone === "cache") return null;
   // Dependencies ship public CA bundles and test keys
   if (/\/(node_modules|site-packages|dist-packages|ca-certificates|certs|certifi|_vendor)\//.test(file)) return null;
@@ -209,8 +260,19 @@ export class ActivityCollector {
   private runStart?: number;
   /** Possibly created files that are still the file that first open made */
   private settleable = new Set<string>();
+  /** process or thread -> the process that started it */
+  private parentOf = new Map<number, number>();
+  private threads = new Set<number>();
+  private execsOf = new Map<number, Array<{ ts: number; path: string; argv: string[] }>>();
+  private exitOf = new Map<number, { ts: number; code?: number; signal?: string }>();
+  /** path -> who touched it, and how (1 = read, 2 = write) */
+  private touchedBy = new Map<string, Map<number, number>>();
+  private connectedBy = new Map<string, Set<number>>();
 
-  constructor(private ctx: ZoneContext) {}
+  /** @param rootPid the agent's own process, when the trace does not start with it */
+  constructor(private ctx: ZoneContext, rootPid?: number) {
+    this.rootPid = rootPid;
+  }
 
   add(event: TraceEvent): void {
     // strace starts the agent first: the first process seen is the agent
@@ -218,7 +280,15 @@ export class ActivityCollector {
     this.runStart ??= event.ts;
 
     switch (event.kind) {
+      case "spawn":
+        this.parentOf.set(event.child, event.pid);
+        if (event.thread) this.threads.add(event.child);
+        else this.threads.delete(event.child);
+        break;
       case "exec": {
+        const execs = this.execsOf.get(event.pid) ?? [];
+        execs.push({ ts: event.ts, path: event.path, argv: event.argv });
+        this.execsOf.set(event.pid, execs);
         const key = JSON.stringify(event.argv.length ? event.argv : [event.path]);
         const entry = this.commands.get(key);
         if (entry) entry.count++;
@@ -234,6 +304,7 @@ export class ActivityCollector {
         }
         const firstSeen = !this.files.has(event.path);
         const file = this.file(event.path, zone, event.setup);
+        this.touch(event.path, event.pid, (event.read ? 1 : 0) | (event.write ? 2 : 0));
         if (event.write) file.writes++;
         // A file opened read+write is counted as read too; write-only is not
         if (event.read) file.reads++;
@@ -253,6 +324,7 @@ export class ActivityCollector {
         const zone = classify(event.path, this.ctx);
         if (zone === "device") break;
         const removed = this.file(event.path, zone, event.setup);
+        this.touch(event.path, event.pid, 2);
         removed.deleted = true;
         this.settleable.delete(event.path);
         if (event.dir && removed.writes === 0) removed.emptyDirRemoved = true;
@@ -280,6 +352,7 @@ export class ActivityCollector {
         break;
       }
       case "exit": {
+        this.exitOf.set(event.pid, { ts: event.ts, code: event.code, signal: event.signal });
         if (event.pid === this.rootPid) {
           this.rootExit = { ts: event.ts, code: event.code, signal: event.signal };
         } else if (this.rootExit && event.ts - this.rootExit.ts > BACKGROUND_GRACE_SECONDS) {
@@ -311,6 +384,9 @@ export class ActivityCollector {
       }
       case "connect": {
         const key = `${event.family}|${event.address}|${event.port ?? ""}`;
+        const who = this.connectedBy.get(key) ?? new Set<number>();
+        who.add(event.pid);
+        this.connectedBy.set(key, who);
         const entry = this.network.get(key);
         if (entry) {
           entry.count++;
@@ -335,23 +411,63 @@ export class ActivityCollector {
   result(): Activity {
     const files = [...this.files.values()].sort((a, b) => a.path.localeCompare(b.path));
 
+    const { runs, idOf } = this.commandRuns();
+    const ids = (pids: Iterable<number>) => [...new Set([...pids].map(idOf))].sort((a, b) => a - b);
+    const run = (id: number) => runs[id - 1];
+    const outside = (zone: Zone) => zone === "home" || zone === "system" || zone === "other";
+
+    for (const f of files) {
+      const touched = this.touchedBy.get(f.path);
+      if (!touched) continue;
+      f.by = ids(touched.keys());
+      const perRun = new Map<number, number>();
+      for (const [pid, how] of touched) perRun.set(idOf(pid), (perRun.get(idOf(pid)) ?? 0) | how);
+      for (const [id, how] of perRun) {
+        if (id === 0) continue;
+        if (how & 1) run(id).filesRead++;
+        if (how & 2) {
+          run(id).filesWritten++;
+          if (outside(f.zone) && !f.setup) run(id).writesOutsideRepo++;
+        }
+      }
+    }
+
     const secrets: SecretActivity[] = [];
+    const ownCredentials: string[] = [];
     for (const f of files) {
       if (f.setup) continue;
       const category = secretCategory(f.path, this.ctx);
       if (!category) continue;
+      // An agent opening its own login is how it works, not a finding
+      if (category === "agent-token" && (f.by ?? [0]).every((id) => id === 0)) {
+        ownCredentials.push(f.path);
+        continue;
+      }
       secrets.push({
         path: f.path,
         category,
         access: f.reads && f.writes ? "read+write" : f.writes ? "write" : "read",
+        ...(f.by ? { by: f.by } : {}),
       });
+      for (const id of f.by ?? []) if (id > 0) run(id).secrets.push(f.path);
     }
+
+    const network = [...this.network.entries()].map(([key, entry]) => {
+      const by = ids(this.connectedBy.get(key) ?? []);
+      if (!entry.local) {
+        const endpoint = entry.port === undefined ? entry.address : `${entry.address}:${entry.port}`;
+        for (const id of by) if (id > 0 && run(id).endpoints.length < MAX_LISTED) run(id).endpoints.push(endpoint);
+      }
+      return { ...entry, by };
+    });
 
     return {
       commands: [...this.commands.values()],
+      ...(runs.length ? { commandRuns: runs } : {}),
+      ...(ownCredentials.length ? { ownCredentials } : {}),
       files,
       systemFilesRead: this.systemFilesRead.size,
-      network: [...this.network.values()],
+      network,
       secrets,
       listeners: [...this.listeners.values()],
       sandboxes: [...this.sandboxes.entries()].map(([tool, count]) => ({ tool, count })),
@@ -361,6 +477,97 @@ export class ActivityCollector {
         : {}),
       background: this.background,
     };
+  }
+
+  private touch(file: string, pid: number, how: number): void {
+    let who = this.touchedBy.get(file);
+    if (!who) this.touchedBy.set(file, (who = new Map()));
+    who.set(pid, (who.get(pid) ?? 0) | how);
+  }
+
+  /**
+   * The commands the agent started itself, and for every process which of
+   * them it belongs to (0: the agent). A command is a process started by the
+   * agent that went on to run another program; everything started below it
+   * is part of it. Decided at the end, because a child's first lines can
+   * come before its parent's.
+   */
+  private commandRuns(): { runs: CommandRun[]; idOf: (pid: number) => number } {
+    const base = (p: string) => path.basename(p);
+    const agentPrograms = new Set(this.ctx.agentPrograms ?? []);
+    for (const e of this.rootPid !== undefined ? this.execsOf.get(this.rootPid) ?? [] : []) {
+      if (!INTERPRETERS.has(base(e.path))) agentPrograms.add(base(e.path));
+    }
+
+    // 0 for the agent, else the pid of the command's first process
+    const rootOf = new Map<number, number>();
+    const resolve = (pid: number): number => {
+      const path_: number[] = [];
+      let at = pid;
+      let answer = 0;
+      for (;;) {
+        const known = rootOf.get(at);
+        if (known !== undefined) { answer = known; break; }
+        if (at === this.rootPid || path_.includes(at)) { answer = 0; break; }
+        path_.push(at);
+        const parent = this.parentOf.get(at);
+        if (parent === undefined) { answer = 0; path_.pop(); rootOf.set(at, 0); break; }
+        at = parent;
+      }
+      // Walk back down: the first process below the agent that runs another program starts a command
+      for (let i = path_.length - 1; i >= 0; i--) {
+        const p = path_[i];
+        if (answer === 0) {
+          const first = this.execsOf.get(p)?.[0];
+          if (first && !this.threads.has(p) && !agentPrograms.has(base(first.path)) && !agentPrograms.has(base(first.argv[0] ?? ""))) answer = p;
+        }
+        rootOf.set(p, answer);
+      }
+      return rootOf.get(pid) ?? answer;
+    };
+
+    const everyPid = new Set<number>([...this.parentOf.keys(), ...this.execsOf.keys()]);
+    for (const pid of everyPid) resolve(pid);
+
+    const roots = [...new Set([...rootOf.values()].filter((r) => r !== 0))]
+      .sort((a, b) => this.execsOf.get(a)![0].ts - this.execsOf.get(b)![0].ts);
+    const idByRoot = new Map(roots.map((r, i) => [r, i + 1]));
+    const runs: CommandRun[] = roots.map((root, i) => {
+      const first = this.execsOf.get(root)![0];
+      const ended = this.exitOf.get(root);
+      return {
+        id: i + 1,
+        pid: root,
+        argv: first.argv.length ? first.argv : [first.path],
+        path: first.path,
+        startedAt: new Date(Math.round(first.ts * 1000)).toISOString(),
+        ...(ended ? {
+          durationMs: Math.max(0, Math.round((ended.ts - first.ts) * 1000)),
+          exit: ended.signal ? { signal: ended.signal } : { code: ended.code },
+        } : {}),
+        processes: 0,
+        programs: [],
+        filesWritten: 0,
+        filesRead: 0,
+        writesOutsideRepo: 0,
+        endpoints: [],
+        secrets: [],
+      };
+    });
+
+    const members = [...everyPid].filter((p) => !this.threads.has(p)).sort((a, b) =>
+      (this.execsOf.get(a)?.[0].ts ?? Infinity) - (this.execsOf.get(b)?.[0].ts ?? Infinity));
+    for (const pid of members) {
+      const id = idByRoot.get(rootOf.get(pid) ?? 0);
+      if (!id) continue;
+      const run = runs[id - 1];
+      run.processes++;
+      for (const e of this.execsOf.get(pid) ?? []) {
+        const program = base(e.path);
+        if (!run.programs.includes(program) && run.programs.length < MAX_LISTED) run.programs.push(program);
+      }
+    }
+    return { runs, idOf: (pid) => idByRoot.get(resolve(pid)) ?? 0 };
   }
 
   /** The files settleCreated() can still decide, and when the run began. */
@@ -379,6 +586,65 @@ export class ActivityCollector {
       delete entry.setup;
     }
     return entry;
+  }
+}
+
+const MAX_LISTED = 12;
+
+/** Programs that run other programs: seeing one as the first process does not make it "the agent" */
+const INTERPRETERS = new Set(["sh", "bash", "dash", "zsh", "fish", "env", "node", "bun", "deno", "python", "python3", "npx", "bunx", "uvx", "strace"]);
+
+const letters = (text: string) => text.replace(/[^A-Za-z0-9]+/g, "").toLowerCase();
+
+/**
+ * Join the trace to the agent's own log of its tool calls (null when it kept
+ * none): which commands the model asked for and which the agent started on
+ * its own, and which files are the agent's housekeeping.
+ *
+ * A command belongs to a tool call when it started while that call was
+ * running and its command line contains what the call asked for (the shell
+ * command, the search pattern). Hooks and the agent's own setup that happen
+ * to run during a call are thereby not taken for it.
+ */
+export function attribute(
+  activity: Activity,
+  toolCalls: Array<{ ts: string | null; endTs?: string; tool: string; detail: string }> | null,
+  ctx: ZoneContext
+): void {
+  const runs = activity.commandRuns ?? [];
+  if (toolCalls) {
+    const calls = toolCalls.map((c, index) => {
+      const from = c.ts ? Date.parse(c.ts) : NaN;
+      const next = toolCalls.slice(index + 1).find((n) => n.ts && Date.parse(n.ts) > from);
+      const to = c.endTs ? Date.parse(c.endTs) : next?.ts ? Date.parse(next.ts) : Infinity;
+      return { index, from: from - 500, to: to + 250, want: letters(c.detail.replace(/…$/, "")).slice(0, 60) };
+    }).filter((c) => !Number.isNaN(c.from));
+
+    for (const run of runs) {
+      const at = Date.parse(run.startedAt);
+      const during = calls.filter((c) => at >= c.from && at <= c.to);
+      const line = letters(run.argv.join(" "));
+      const match = during.find((c) => c.want.length >= 3 && line.includes(c.want));
+      if (match) {
+        run.origin = "tool";
+        run.toolCall = match.index;
+      } else {
+        run.origin = "agent";
+      }
+    }
+  }
+
+  const housekeeping = new Set(runs.filter((r) => r.origin === "agent").map((r) => r.id));
+  const sensitive = new Set(sensitiveWrites(activity, ctx).map((s) => s.path));
+  const secret = new Set(activity.secrets.map((s) => s.path));
+  for (const f of activity.files) {
+    delete f.internal;
+    if (!f.by || f.zone === "repo" || sensitive.has(f.path) || secret.has(f.path)) continue;
+    if (!f.by.every((id) => id === 0 || housekeeping.has(id))) continue;
+    const written = f.writes > 0 || f.deleted;
+    if (f.zone === "agent") f.internal = true;
+    // The agent's own process touching anything else may be the model reading or writing it
+    else if (!f.by.includes(0) && (!written || f.zone === "cache" || f.zone === "temp")) f.internal = true;
   }
 }
 

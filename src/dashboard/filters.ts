@@ -33,8 +33,9 @@ export interface FileLike {
   writes: number;
   created: boolean;
   maybeCreated?: boolean;
-  deleted: boolean;
+  deleted?: boolean;
   setup?: boolean;
+  internal?: boolean;
 }
 
 export interface CommandLike {
@@ -179,10 +180,12 @@ export function fileMarks(f: FileLike): string[] {
 
 export function filterFiles<T extends FileLike>(
   files: T[],
-  f: { q?: string; zone?: string; mode?: string; sort?: string }
+  f: { q?: string; zone?: string; mode?: string; sort?: string; internal?: string }
 ): T[] {
   const mode = f.mode || "written";
   const rows = files.filter((file) => {
+    // The agent's own housekeeping stays out of the way unless asked for
+    if (f.internal === "only" ? !file.internal : f.internal !== "show" && file.internal) return false;
     if (f.zone && file.zone !== f.zone) return false;
     if (mode === "written" && !(file.writes > 0 || file.created || file.deleted)) return false;
     if (mode === "read" && !(file.reads > 0 && file.writes === 0 && !file.deleted)) return false;
@@ -195,6 +198,66 @@ export function filterFiles<T extends FileLike>(
   if (f.sort === "path") return rows.sort(byPath);
   if (f.sort === "reads") return rows.sort((a, b) => b.reads - a.reads || b.writes - a.writes || byPath(a, b));
   return rows.sort((a, b) => b.writes - a.writes || b.reads - a.reads || byPath(a, b));
+}
+
+export interface StoryItem {
+  kind: "prompt" | "reply" | "tool" | "command";
+  ts: string | null;
+  text?: string;
+  subagent?: boolean;
+  call?: any;
+  commands?: any[];
+  run?: any;
+}
+
+/**
+ * One account of a run in time order: what was asked, what the agent called,
+ * the commands each call started, and what the agent answered. Commands the
+ * agent started on its own are not part of it. Without a session log the
+ * story is the commands themselves.
+ */
+export function storyOf(messages: any[] | null, toolCalls: any[] | null, commandRuns: any[] | null): StoryItem[] {
+  const items: Array<StoryItem & { order: number }> = [];
+  let order = 0;
+  (messages || []).forEach((m) => {
+    items.push({ kind: m.role === "user" ? "prompt" : "reply", ts: m.ts || null, text: m.text, subagent: !!m.subagent, order: order++ });
+  });
+  const byCall: Record<number, any[]> = {};
+  (commandRuns || []).forEach((run) => {
+    if (run.origin === "tool" && typeof run.toolCall === "number") (byCall[run.toolCall] = byCall[run.toolCall] || []).push(run);
+    else if (!run.origin) items.push({ kind: "command", ts: run.startedAt || null, run: run, order: order++ });
+  });
+  (toolCalls || []).forEach((call, index) => {
+    items.push({ kind: "tool", ts: call.ts || null, call: call, commands: byCall[index] || [], order: order++ });
+  });
+  const rank: Record<string, number> = { prompt: 0, tool: 1, command: 1, reply: 2 };
+  items.sort((a, b) => {
+    if (a.ts && b.ts && a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
+    return rank[a.kind] - rank[b.kind] || a.order - b.order;
+  });
+  return items.map((item) => {
+    const rest: StoryItem & { order?: number } = { ...item };
+    delete rest.order;
+    return rest;
+  });
+}
+
+/** What a command did, in one line. */
+export function runSummaryLine(run: any): string {
+  const count = (n: number, one: string, many: string) => n.toLocaleString("en-US") + " " + (n === 1 ? one : many);
+  if (!run.exit && run.durationMs === undefined) return "still running when the record ended";
+  const parts: string[] = [];
+  if (run.exit) parts.push(run.exit.signal ? "killed by " + run.exit.signal : "exit " + run.exit.code);
+  if (run.durationMs !== undefined) {
+    const s = run.durationMs / 1000;
+    parts.push(s < 60 ? s.toFixed(s < 10 ? 1 : 0) + " s" : s < 3600 ? Math.floor(s / 60) + " min " + Math.round(s % 60) + " s" : Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min");
+  }
+  if (run.processes > 1) parts.push(count(run.processes, "process", "processes"));
+  if (run.filesWritten > 0) parts.push("wrote " + count(run.filesWritten, "file", "files") + (run.writesOutsideRepo > 0 ? " (" + run.writesOutsideRepo.toLocaleString("en-US") + " outside the repository)" : ""));
+  if (run.filesRead > 0) parts.push("read " + count(run.filesRead, "file", "files"));
+  if (run.endpoints && run.endpoints.length) parts.push(count(run.endpoints.length, "remote endpoint", "remote endpoints"));
+  if (run.secrets && run.secrets.length) parts.push(count(run.secrets.length, "credential file", "credential files"));
+  return parts.join(" · ");
 }
 
 /** Files written or removed outside the repository, temp directories, caches and the agent's own state. */
@@ -274,5 +337,5 @@ export function matchesEvent(e: EventLike, f: EventFilter): boolean {
 /** The functions the page carries, in an order in which each can be defined. */
 export const PAGE_FUNCTIONS = [
   matches, commandLine, riskOf, filterRuns, timeRange, runFacets, fileMarks, filterFiles, filterCommands, filterNetwork,
-  eventSeries, eventLabel, eventDetail, matchesEvent, runFlags, outsideWrites, sensitiveLabel,
+  eventSeries, eventLabel, eventDetail, matchesEvent, runFlags, outsideWrites, sensitiveLabel, storyOf, runSummaryLine,
 ];
