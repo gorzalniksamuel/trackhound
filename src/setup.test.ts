@@ -230,13 +230,11 @@ describe("setting everything up in one step", () => {
 });
 
 describe("agent sessions running on this machine", () => {
-  it("finds them and tells recorded ones from unrecorded ones", async () => {
-    const bin = path.join(realBin, "sleepyagent");
-    fs.writeFileSync(bin, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
-    fs.copyFileSync("/bin/sleep", path.join(realBin, "nativeagent"));
-    fs.chmodSync(path.join(realBin, "nativeagent"), 0o755);
-    const plain = spawn(path.join(realBin, "nativeagent"), ["30"], { cwd: work, env, stdio: "ignore" });
-    const recorded = spawn(path.join(realBin, "nativeagent"), ["30"], { cwd: work, env: { ...env, TRACKHOUND_RUN_ID: "2026-12-20T10-00-00_aaaaaa" }, stdio: "ignore" });
+  it.runIf(process.platform === "linux")("finds them and tells recorded ones from unrecorded ones", async () => {
+    // A stand-in that stays what it is called: a script the shell keeps running
+    fs.writeFileSync(path.join(realBin, "nativeagent"), "#!/bin/sh\ntrap 'kill $!' TERM\nsleep 30 &\nwait\n", { mode: 0o755 });
+    const plain = spawn(path.join(realBin, "nativeagent"), [], { cwd: work, env, stdio: "ignore" });
+    const recorded = spawn(path.join(realBin, "nativeagent"), [], { cwd: work, env: { ...env, TRACKHOUND_RUN_ID: "2026-12-20T10-00-00_aaaaaa" }, stdio: "ignore" });
     try {
       await new Promise((r) => setTimeout(r, 300));
       const sessions = await listSessions(["nativeagent"]);

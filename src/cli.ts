@@ -373,7 +373,8 @@ function handOverToRecorder(): void {
   const stdio: Array<"inherit" | "ignore" | "pipe"> = [0, 1, 2].map((fd) => {
     let isPipe = false;
     try {
-      isPipe = fstatSync(fd).isFIFO();
+      // Reopening by name needs /proc
+      isPipe = process.platform === "linux" && fstatSync(fd).isFIFO();
     } catch {
       // closed
     }
