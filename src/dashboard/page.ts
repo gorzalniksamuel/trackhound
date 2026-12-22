@@ -3,8 +3,12 @@
  * Everything from the records is written with textContent, never as markup.
  *
  * Kept free of backticks and dollar-brace so it can live in String.raw.
+ * The search and filter functions come from filters.ts, which the server
+ * uses too.
  */
-export const PAGE = String.raw`<!doctype html>
+import { PAGE_FUNCTIONS } from "./filters.js";
+
+const TEMPLATE = String.raw`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -38,6 +42,7 @@ header.top { display: flex; align-items: center; gap: 14px; padding: 10px 18px; 
 header.top h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 header.top .dirs { color: var(--text-2); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 header.top .sync { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+input[type=search]:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--s1); outline-offset: 1px; }
 .layout { display: grid; grid-template-columns: 330px minmax(0, 1fr); min-height: calc(100% - 45px); }
 aside { border-right: 1px solid var(--line); background: var(--surface); overflow-y: auto; height: calc(100vh - 45px); position: sticky; top: 45px; }
 main { padding: 18px 22px 60px; min-width: 0; }
@@ -48,6 +53,7 @@ main { padding: 18px 22px 60px; min-width: 0; }
 .run .agent { font-weight: 600; }
 .run .when { color: var(--text-2); font-size: 12px; white-space: nowrap; }
 .run .cmdline { color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 2px 0 5px; }
+.run .flags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
 .run .row3 { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-2); }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px 1px 6px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--surface); color: var(--text); }
 .badge i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--unknown); }
@@ -55,6 +61,8 @@ main { padding: 18px 22px 60px; min-width: 0; }
 .badge.live i { background: var(--s1); animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: 0.25; } }
 h2 { font-size: 20px; margin: 0 0 2px; letter-spacing: -0.01em; }
+h2.group { font-size: 15px; margin: 22px 0 10px; }
+h2.group + .sub { margin: -6px 0 10px; }
 h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-2); margin: 0 0 10px; font-weight: 650; }
 .sub { color: var(--text-2); font-size: 13px; margin-bottom: 4px; }
 .cmd { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px; margin: 10px 0 16px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
@@ -103,10 +111,44 @@ pre.patch .a { background: var(--add); } pre.patch .d { background: var(--del); 
 .tip { position: absolute; pointer-events: none; background: var(--text); color: var(--surface); border-radius: 6px; padding: 6px 9px; font-size: 12px; line-height: 1.5; white-space: nowrap; z-index: 3; display: none; }
 .tip b { font-weight: 600; }
 .empty { color: var(--text-2); padding: 40px 0; text-align: center; }
+.start { max-width: 560px; margin: 40px auto; }
+.start ol { padding-left: 20px; } .start li { margin-bottom: 10px; }
+.start code { display: block; margin-top: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; }
+.listfilters { padding: 10px 12px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--surface); z-index: 2; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.listfilters .range { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 4px 6px; align-items: center; font-size: 12px; color: var(--text-2); }
+.listfilters .range input { width: 100%; }
+.listfilters input[type=search] { width: 100%; }
+.listfilters .row { display: flex; gap: 6px; } .listfilters select { flex: 1; min-width: 0; }
+.listfilters .count { font-size: 12px; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; }
+.listfilters input[type=datetime-local] { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); }
+.day { padding: 6px 12px 4px; font-size: 11.5px; font-weight: 600; color: var(--text-2); background: var(--page); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
+.top .nav { font: inherit; font-size: 12.5px; padding: 4px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--text); cursor: pointer; white-space: nowrap; display: inline-flex; gap: 7px; align-items: center; }
+.top .nav[aria-current="true"] { border-color: var(--text-2); font-weight: 600; }
+.top .nav i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); display: inline-block; }
+.top .nav i.on { background: var(--low, #2e9e5b); }
+.settings { max-width: 900px; }
+.settings h2 { margin: 0 0 4px; font-size: 18px; }
+.switch { font: inherit; font-size: 12.5px; padding: 3px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text); cursor: pointer; min-width: 128px; }
+.switch[aria-pressed="true"] { border-color: var(--text-2); font-weight: 600; }
+.switch:disabled { opacity: .6; cursor: default; }
+.note { font-size: 12.5px; color: var(--text-2); margin-top: 10px; }
+.note code, .settings td code { background: var(--page); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+.settings select { font: inherit; }
+button.link { background: none; border: 0; padding: 0; color: var(--s1); cursor: pointer; font: inherit; font-size: 12px; }
+.runfilter { position: sticky; top: 45px; z-index: 4; background: var(--page); padding: 8px 0 10px; margin-bottom: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.runfilter input[type=search] { flex: 1; min-width: 220px; max-width: 520px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font: inherit; font-size: 12.5px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text-2); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.chip i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; background: var(--text-3); }
+.chip[aria-pressed="true"] { color: var(--text); border-color: var(--text-2); font-weight: 600; }
+.strip svg { cursor: crosshair; }
+.window { font-size: 12.5px; color: var(--text-2); margin-top: 6px; display: flex; gap: 10px; align-items: center; min-height: 20px; }
+.cardhead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.cardhead .n { font-size: 12px; color: var(--text-2); white-space: nowrap; }
 .feed td { font-size: 12.5px; }
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; }
-  aside { position: static; height: auto; max-height: 260px; border-right: 0; border-bottom: 1px solid var(--line); }
+  aside { position: static; height: auto; max-height: 340px; border-right: 0; border-bottom: 1px solid var(--line); }
 }
 </style>
 </head>
@@ -114,21 +156,34 @@ pre.patch .a { background: var(--add); } pre.patch .d { background: var(--del); 
 <header class="top">
   <h1>Trackhound</h1>
   <div class="dirs" id="dirs"></div>
+  <button class="nav" id="navsettings" type="button"><i id="navdot"></i><span id="navtext">Agents and settings</span></button>
   <div class="sync" id="sync"></div>
 </header>
 <div class="layout">
-  <aside id="list" aria-label="Recorded runs"></aside>
+  <aside aria-label="Recorded runs"><div class="listfilters" id="listfilters"></div><div id="list"></div></aside>
   <main id="main"><div class="empty">Loading…</div></main>
 </div>
 <script>
 "use strict";
+/*FILTERS*/
 var SERIES = [
   { key: "commands", label: "Commands", color: "var(--s1)" },
   { key: "reads", label: "File reads", color: "var(--s2)" },
   { key: "writes", label: "File writes", color: "var(--s3)" },
   { key: "network", label: "Connections", color: "var(--s4)" }
 ];
-var state = { runs: [], selected: null, detail: null, detailKey: "", patch: null, fileFilter: "", fileZone: "", fileMode: "written" };
+var EVENT_KINDS = SERIES.concat([{ key: "other", label: "Other", color: "var(--text-3)" }]);
+var PAGE_SIZE = 200;
+function emptyList() { return { q: "", risk: "", agent: "", repo: "", flag: "", when: "", fromText: "", toText: "" }; }
+var state = {
+  runs: [], dirs: [], selected: null, detail: null, detailKey: "",
+  list: emptyList(), facetKey: "",
+  run: null, redraws: [], view: "runs", system: null, systemKey: "", saving: "", saveError: ""
+};
+function freshRunState() {
+  return { q: "", fileZone: "", fileMode: "written", fileSort: "writes", netScope: "", kinds: {}, from: null, to: null, events: null, eventsKey: "", loading: false };
+}
+state.run = freshRunState();
 
 function el(tag, attrs, children) {
   var node = document.createElement(tag);
@@ -137,6 +192,7 @@ function el(tag, attrs, children) {
     if (v === null || v === undefined || v === false) return;
     if (k === "class") node.className = v;
     else if (k === "text") node.textContent = v;
+    else if (k === "value") node.value = v;
     else if (k.slice(0, 2) === "on") node.addEventListener(k.slice(2), v);
     else node.setAttribute(k, v === true ? "" : v);
   });
@@ -165,46 +221,115 @@ function when(iso) {
   if (isNaN(d)) return iso || "";
   return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
+function dayOf(iso) {
+  var d = new Date(iso);
+  if (isNaN(d)) return "";
+  var today = new Date(); today.setHours(0, 0, 0, 0);
+  var that = new Date(d.getTime()); that.setHours(0, 0, 0, 0);
+  var diff = Math.round((today - that) / 86400000);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" });
+}
 function clock(iso) {
   var d = new Date(iso);
   return isNaN(d) ? "" : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 function base(p) { return String(p || "").split("/").filter(Boolean).pop() || p; }
-function quote(argv) {
-  return (argv || []).map(function (a) { return /^[A-Za-z0-9_.,:=@%+\/-]+$/.test(a) ? a : JSON.stringify(a); }).join(" ");
-}
 function riskBadge(run) {
   if (run.state === "recording") return el("span", { class: "badge live" }, [el("i"), "Recording"]);
-  var level = String((run.summary && run.summary.riskLevel) || "Unknown").replace(/[^A-Za-z ]/g, "").trim() || "Unknown";
-  var cls = /^low/i.test(level) ? "low" : /^medium/i.test(level) ? "medium" : /^high/i.test(level) ? "high" : "";
-  return el("span", { class: "badge " + cls, title: "Risk score " + ((run.summary && run.summary.riskScore) || 0) }, [el("i"), level + " risk"]);
+  var risk = riskOf(run);
+  var label = risk.charAt(0).toUpperCase() + risk.slice(1);
+  return el("span", { class: "badge " + (risk === "unknown" ? "" : risk), title: "Risk score " + ((run.summary && run.summary.riskScore) || 0) }, [el("i"), label + " risk"]);
 }
 function clip(text, max) { return text.length > max ? text.slice(0, max) + " … (" + num(text.length - max) + " more characters)" : text; }
 function getJson(url) {
   return fetch(url).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); });
 }
+function postJson(url, body) {
+  return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+    return r.json().then(function (data) { if (!r.ok) throw new Error(data.error || String(r.status)); return data; });
+  });
+}
+function option(value, text, current) { return el("option", { value: value, text: text, selected: value === current }); }
+function countText(shown, all, noun) { return shown === all ? num(all) + " " + noun : num(shown) + " of " + num(all) + " " + noun; }
 
 /* ---------- list ---------- */
+function listWindow() {
+  var l = state.list;
+  if (l.when !== "custom") return timeRange(l.when, Date.now());
+  var from = Date.parse(l.fromText), to = Date.parse(l.toText);
+  return { from: isNaN(from) ? null : from, to: isNaN(to) ? null : to };
+}
+function listFiltered() {
+  var w = listWindow(), l = state.list;
+  return filterRuns(state.runs, { q: l.q, risk: l.risk, agent: l.agent, repo: l.repo, flag: l.flag, from: w.from, to: w.to });
+}
+function listIsFiltered() { return !!(state.list.q || state.list.risk || state.list.agent || state.list.repo || state.list.flag || state.list.when); }
+function renderListFilters() {
+  var facets = runFacets(state.runs);
+  var key = JSON.stringify(facets) + (state.list.when === "custom");
+  if (key === state.facetKey) return;
+  state.facetKey = key;
+  var host = document.getElementById("listfilters");
+  var active = document.activeElement && document.activeElement.id === "listq";
+  function set(name) { return function (e) { state.list[name] = e.target.value; renderList(); }; }
+  host.replaceChildren(
+    el("input", { type: "search", id: "listq", placeholder: "Search runs: agent, command, repository", "aria-label": "Search runs", value: state.list.q, oninput: set("q") }),
+    el("div", { class: "row" }, [
+      el("select", { "aria-label": "Risk", onchange: set("risk") }, [option("", "Any risk", state.list.risk)].concat(facets.risks.map(function (r) { return option(r, r === "recording" ? "Recording" : r.charAt(0).toUpperCase() + r.slice(1) + " risk", state.list.risk); }))),
+      el("select", { "aria-label": "Agent", onchange: set("agent") }, [option("", "Any agent", state.list.agent)].concat(facets.agents.map(function (a) { return option(a, a, state.list.agent); })))
+    ]),
+    el("select", { "aria-label": "Findings", onchange: set("flag") }, [
+      option("", "With or without findings", state.list.flag), option("any", "Any finding", state.list.flag),
+      option("sensitive", "Sensitive writes (instructions, settings, hooks)", state.list.flag), option("secrets", "Secrets touched", state.list.flag),
+      option("outside", "Writes outside the repository", state.list.flag), option("ports", "Ports opened to the network", state.list.flag),
+      option("daemons", "Daemon sockets used", state.list.flag), option("leftover", "Processes left running", state.list.flag)
+    ]),
+    el("select", { "aria-label": "Time", onchange: function (e) { state.list.when = e.target.value; renderListFilters(); renderList(); } }, [
+      option("", "Any time", state.list.when), option("today", "Today", state.list.when), option("yesterday", "Yesterday", state.list.when),
+      option("24h", "Last 24 hours", state.list.when), option("7d", "Last 7 days", state.list.when), option("30d", "Last 30 days", state.list.when),
+      option("custom", "Between two times…", state.list.when)
+    ]),
+    state.list.when === "custom" ? el("div", { class: "range" }, [
+      el("span", { text: "From" }), el("input", { type: "datetime-local", "aria-label": "From", value: state.list.fromText, oninput: set("fromText") }),
+      el("span", { text: "Until" }), el("input", { type: "datetime-local", "aria-label": "Until", value: state.list.toText, oninput: set("toText") })
+    ]) : "",
+    el("div", { class: "count", id: "listcount" })
+  );
+  if (facets.repos.length > 1) host.insertBefore(el("select", { "aria-label": "Repository", onchange: set("repo") }, [option("", "Any repository", state.list.repo)].concat(facets.repos.map(function (r) { return option(r, base(r), state.list.repo); }))), host.lastChild);
+  if (active) document.getElementById("listq").focus();
+}
 function renderList() {
   var list = document.getElementById("list");
-  list.replaceChildren();
-  if (state.runs.length === 0) {
-    list.appendChild(el("div", { class: "empty", text: "No runs recorded yet." }));
-    return;
+  var shown = listFiltered();
+  var count = document.getElementById("listcount");
+  if (count) {
+    count.replaceChildren(el("span", { text: countText(shown.length, state.runs.length, "run(s)") }));
+    if (listIsFiltered()) count.appendChild(el("button", { class: "link", text: "Clear filters", onclick: function () { state.list = emptyList(); state.facetKey = ""; renderListFilters(); renderList(); } }));
   }
-  state.runs.forEach(function (run) {
-    list.appendChild(el("button", { class: "run", "aria-current": run.id === state.selected ? "true" : null, onclick: function () { select(run.id); } }, [
+  list.replaceChildren();
+  if (state.runs.length === 0) { list.appendChild(el("div", { class: "empty", text: "No runs recorded yet." })); return; }
+  if (shown.length === 0) { list.appendChild(el("div", { class: "empty", text: "No run matches these filters." })); return; }
+  var perDay = {};
+  shown.forEach(function (run) { var d = dayOf(run.timestamp); perDay[d] = (perDay[d] || 0) + 1; });
+  var day = null;
+  shown.forEach(function (run) {
+    var d = dayOf(run.timestamp);
+    if (d !== day) { day = d; list.appendChild(el("div", { class: "day" }, [el("span", { text: d }), el("span", { text: perDay[d] + " run(s)" })])); }
+    list.appendChild(el("button", { class: "run", "aria-current": state.view === "runs" && run.id === state.selected ? "true" : null, onclick: function () { select(run.id); } }, [
       el("div", { class: "row1" }, [
         el("span", { class: "agent", text: run.agent || (run.state === "recording" ? "Agent running" : "Agent") }),
         el("span", { class: "when", text: when(run.timestamp) })
       ]),
-      el("div", { class: "cmdline mono", text: run.command ? quote(run.command) : base(run.repo) }),
+      el("div", { class: "cmdline mono", text: run.command ? commandLine(run.command) : base(run.repo) }),
       el("div", { class: "row3" }, [
         riskBadge(run),
         el("span", { text: base(run.repo) }),
         run.state === "finished" ? el("span", { text: duration(run.durationMs) }) : null,
         run.state === "finished" && run.exitCode !== 0 ? el("span", { class: "tag bad", text: "exit " + run.exitCode }) : null
-      ])
+      ]),
+      runFlags(run).length ? el("div", { class: "flags" }, runFlags(run).map(function (f) { return el("span", { class: "tag bad", text: f.label }); })) : null
     ]));
   });
 }
@@ -216,6 +341,16 @@ function tile(label, value, flag) {
 function card(title, body, extraClass) {
   return el("section", { class: "card" + (extraClass ? " " + extraClass : "") }, [el("h3", { text: title })].concat(body));
 }
+/* A card whose body is redrawn when the run's filters change. draw(host) returns the text for the count. */
+function liveCard(title, controls, draw) {
+  var count = el("span", { class: "n" });
+  var host = el("div");
+  function redraw() { count.textContent = draw(host) || ""; }
+  state.redraws.push(redraw);
+  redraw();
+  return el("section", { class: "card" }, [el("div", { class: "cardhead" }, [el("h3", { text: title }), count]), controls, host]);
+}
+function redrawAll() { state.redraws.forEach(function (f) { f(); }); }
 function table(head, rows) {
   return el("table", null, [
     el("thead", null, [el("tr", null, head.map(function (h) { return el("th", { class: h.num ? "num" : h.fit ? "fit" : null, text: h.label }); }))]),
@@ -229,14 +364,31 @@ function row(cells) {
     return el("td", { text: c === null || c === undefined ? "" : String(c) });
   }));
 }
+function nothing(text) { return el("div", { class: "muted", text: text }); }
 
-function timelineChart(t) {
+function timelineChart(t, onWindow) {
   var wrap = el("div", { class: "chart" });
-  if (!t || !t.total) { wrap.appendChild(el("div", { class: "muted", text: "No events were traced for this run." })); return wrap; }
+  if (!t || !t.total) { wrap.appendChild(nothing("No events were traced for this run.")); return wrap; }
   var tip = el("div", { class: "tip" });
   var slices = t.series.commands.length;
   var startMs = Date.parse(t.start);
   var bars = [];
+  var drag = null;
+  function sliceAt(e, g) {
+    var box = g.getBoundingClientRect();
+    return Math.max(0, Math.min(slices - 1, Math.floor(((e.clientX - box.left) / box.width) * slices)));
+  }
+  function showSelection() {
+    var r = state.run;
+    bars.forEach(function (b) {
+      if (r.from === null) { b.sel.setAttribute("opacity", 0); return; }
+      var a = Math.round((r.from - startMs) / t.sliceMs), z = Math.round((r.to - startMs) / t.sliceMs);
+      b.sel.setAttribute("x", a * b.bw); b.sel.setAttribute("width", Math.max(1, (z - a) * b.bw)); b.sel.setAttribute("opacity", 0.14);
+    });
+    note.replaceChildren.apply(note, r.from === null
+      ? [el("span", { text: "Click or drag across the chart to see the events of that time." })]
+      : [el("span", { text: "Showing " + clock(new Date(r.from).toISOString()) + " – " + clock(new Date(r.to).toISOString()) + " in the event log" }), el("button", { class: "link", text: "Show the whole run", onclick: function () { state.run.from = null; state.run.to = null; showSelection(); onWindow(); } })]);
+  }
   SERIES.forEach(function (s) {
     var values = t.series[s.key] || [];
     var peak = Math.max.apply(null, values.concat([1]));
@@ -245,6 +397,8 @@ function timelineChart(t) {
     var g = svg("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", "aria-label": s.label + ": " + sum + " in total" });
     g.appendChild(svg("line", { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, stroke: "var(--line)", "stroke-width": 1 }));
     var bw = W / slices;
+    var sel = svg("rect", { x: 0, y: 0, width: bw, height: H, fill: "var(--s1)", opacity: 0 });
+    g.appendChild(sel);
     values.forEach(function (v, i) {
       if (!v) return;
       var h = Math.max(2, (v / peak) * (H - 4));
@@ -252,18 +406,26 @@ function timelineChart(t) {
     });
     var cursor = svg("rect", { x: 0, y: 0, width: bw, height: H, fill: "var(--text)", opacity: 0 });
     g.appendChild(cursor);
-    bars.push({ cursor: cursor, bw: bw });
-    g.addEventListener("mousemove", function (e) { hover(e, g); });
+    bars.push({ cursor: cursor, sel: sel, bw: bw });
+    g.addEventListener("mousemove", function (e) { hover(e, g); if (drag !== null) setWindow(drag, sliceAt(e, g), false); });
     g.addEventListener("mouseleave", function () { tip.style.display = "none"; bars.forEach(function (b) { b.cursor.setAttribute("opacity", 0); }); });
+    g.addEventListener("mousedown", function (e) { e.preventDefault(); drag = sliceAt(e, g); });
+    g.addEventListener("mouseup", function (e) { if (drag === null) return; var from = drag; drag = null; setWindow(from, sliceAt(e, g), true); });
     wrap.appendChild(el("div", { class: "strip" }, [
       el("div", { class: "name" }, [el("i", { style: "background:" + s.color }), s.label]),
       g,
       el("div", { class: "peak", text: num(sum) })
     ]));
   });
+  function setWindow(a, z, done) {
+    var lo = Math.min(a, z), hi = Math.max(a, z);
+    state.run.from = startMs + lo * t.sliceMs;
+    state.run.to = startMs + (hi + 1) * t.sliceMs;
+    showSelection();
+    if (done) onWindow();
+  }
   function hover(e, g) {
-    var box = g.getBoundingClientRect();
-    var i = Math.max(0, Math.min(slices - 1, Math.floor(((e.clientX - box.left) / box.width) * slices)));
+    var i = sliceAt(e, g);
     bars.forEach(function (b) { b.cursor.setAttribute("x", i * b.bw); b.cursor.setAttribute("opacity", 0.08); });
     tip.replaceChildren(el("b", { text: clock(new Date(startMs + i * t.sliceMs).toISOString()) }));
     SERIES.forEach(function (s) {
@@ -281,7 +443,10 @@ function timelineChart(t) {
     el("div", { class: "t" }, [el("span", { text: clock(t.start) }), el("span", { text: "each bar ≈ " + duration(t.sliceMs) }), el("span", { text: clock(t.end) })]),
     el("div", { class: "peak", text: "total" })
   ]));
+  var note = el("div", { class: "window" });
+  wrap.appendChild(note);
   wrap.appendChild(tip);
+  showSelection();
   return wrap;
 }
 
@@ -289,7 +454,7 @@ function postureCard(m, activity) {
   var p = m.agent.posture;
   var items = [];
   if (!p) {
-    items.push(el("div", { class: "muted", text: "Trackhound does not know this command's approval and sandbox settings." }));
+    items.push(nothing("Trackhound does not know this command's approval and sandbox settings."));
   } else {
     var approvals = { ask: "A person approves actions", auto: "A model approves actions", none: "Nothing is asked by default", bypassed: "Approvals are switched off" }[p.approvals] || p.approvals;
     var dl = el("dl", { class: "kv" }, [
@@ -322,49 +487,76 @@ function coverageCard(m) {
   return card("What this record covers", body);
 }
 
+function toolCallsCard(calls) {
+  return liveCard("Tool calls reported by the agent", null, function (host) {
+    var rows = calls.filter(function (c) { return matches(c.tool + " " + (c.detail || "") + " " + (c.decision || ""), state.run.q); });
+    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table(
+      [{ label: "Time", fit: true }, { label: "Tool", fit: true }, { label: "What" }, { label: "Approval" }],
+      rows.map(function (c) {
+        return row([{ class: "muted fit", text: c.ts ? clock(c.ts) : "" }, { class: "fit", node: el("span", null, [c.tool, c.subagent ? el("span", { class: "tag", style: "margin-left:6px", text: "sub-agent" }) : null, c.failed ? el("span", { class: "tag bad", style: "margin-left:6px", text: "failed" }) : null]) }, { class: "detail mono", text: c.detail }, { class: "muted", text: (c.decision || "") + (c.sandboxed ? " · sandboxed" : "") }]);
+      })
+    )]) : nothing("No tool call matches the filter."));
+    return countText(rows.length, calls.length, "call(s)");
+  });
+}
+
+function commandsCard(activity) {
+  return liveCard("Commands", null, function (host) {
+    var rows = filterCommands(activity.commands.slice(), state.run.q);
+    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Runs", num: true }, { label: "Command" }], rows.map(function (c) {
+      return row([{ class: "num", text: num(c.count) }, { class: "detail mono", text: clip(commandLine(c.argv), 400) }]);
+    }))]) : nothing(activity.commands.length ? "No command matches the filter." : "No commands were run."));
+    return countText(rows.length, activity.commands.length, "distinct");
+  });
+}
+
+function networkCard(activity) {
+  var controls = el("div", { class: "controls" }, [
+    el("select", { "aria-label": "Which endpoints", onchange: function (e) { state.run.netScope = e.target.value; redrawAll(); } }, [
+      option("", "All endpoints", state.run.netScope), option("remote", "Remote", state.run.netScope), option("local", "Local", state.run.netScope), option("daemon", "Daemon sockets", state.run.netScope)
+    ])
+  ]);
+  return liveCard("Network", controls, function (host) {
+    var rows = filterNetwork(activity.network.slice(), { q: state.run.q, scope: state.run.netScope });
+    host.replaceChildren(rows.length ? el("div", { class: "scroll" }, [table([{ label: "Endpoint" }, { label: "" }, { label: "Connections", num: true }], rows.map(function (n) {
+      return row([{ class: "detail mono", text: n.address + (n.port !== undefined ? ":" + n.port : "") }, { node: el("span", { class: "tag " + (n.daemon ? "bad" : ""), text: n.daemon ? "daemon: " + n.daemon : n.local ? "local" : "remote" }) }, { class: "num", text: num(n.count) }]);
+    }))]) : nothing(activity.network.length ? "No endpoint matches the filter." : "No connections were made."));
+    return countText(rows.length, activity.network.length, "endpoint(s)");
+  });
+}
+
 function filesCard(activity) {
-  var host = el("div");
   var zones = {};
   activity.files.forEach(function (f) { zones[f.zone] = true; });
-  function draw() {
-    var q = state.fileFilter.toLowerCase();
-    var rows = activity.files.filter(function (f) {
-      if (state.fileMode === "written" && !(f.writes > 0 || f.created || f.deleted)) return false;
-      if (state.fileZone && f.zone !== state.fileZone) return false;
-      return !q || f.path.toLowerCase().indexOf(q) !== -1;
-    });
-    rows.sort(function (a, b) { return (b.writes - a.writes) || (b.reads - a.reads) || a.path.localeCompare(b.path); });
+  function set(name) { return function (e) { state.run[name] = e.target.value; redrawAll(); }; }
+  var controls = el("div", { class: "controls" }, [
+    el("select", { "aria-label": "Which files", onchange: set("fileMode") }, [
+      option("written", "Written, created or deleted", state.run.fileMode), option("all", "All files touched", state.run.fileMode),
+      option("read", "Only read", state.run.fileMode), option("created", "Created", state.run.fileMode),
+      option("possibly", "Possibly created", state.run.fileMode), option("deleted", "Deleted", state.run.fileMode)
+    ]),
+    el("select", { "aria-label": "Location", onchange: set("fileZone") }, [option("", "Everywhere", state.run.fileZone)].concat(Object.keys(zones).sort().map(function (z) { return option(z, z, state.run.fileZone); }))),
+    el("select", { "aria-label": "Order", onchange: set("fileSort") }, [option("writes", "Most written first", state.run.fileSort), option("reads", "Most read first", state.run.fileSort), option("path", "By path", state.run.fileSort)])
+  ]);
+  return liveCard("Files", controls, function (host) {
+    var rows = filterFiles(activity.files.slice(), { q: state.run.q, zone: state.run.fileZone, mode: state.run.fileMode, sort: state.run.fileSort });
     var shown = rows.slice(0, 300);
     host.replaceChildren(
-      el("div", { class: "muted", style: "margin-bottom:6px", text: num(rows.length) + " file(s)" + (rows.length > shown.length ? ", first " + shown.length + " shown" : "") + (activity.systemFilesRead ? " · plus " + num(activity.systemFilesRead) + " system files read (counted only)" : "") }),
-      el("div", { class: "scroll" }, [table(
+      el("div", { class: "muted", style: "margin-bottom:6px", text: (rows.length > shown.length ? "First " + shown.length + " shown. " : "") + (activity.systemFilesRead ? "Plus " + num(activity.systemFilesRead) + " system files read (counted only)." : "") }),
+      rows.length ? el("div", { class: "scroll" }, [table(
         [{ label: "Path" }, { label: "Where" }, { label: "Reads", num: true }, { label: "Writes", num: true }, { label: "" }],
         shown.map(function (f) {
-          var marks = [f.created ? "created" : f.maybeCreated ? "possibly created" : null, f.deleted ? "deleted" : null, f.setup ? "sandbox setup" : null].filter(Boolean).join(", ");
-          return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag" + (f.zone === "repo" || f.zone === "temp" || f.zone === "cache" || f.zone === "agent" ? "" : f.writes > 0 ? " bad" : ""), text: f.zone }) }, { class: "num", text: num(f.reads) }, { class: "num", text: num(f.writes) }, { class: "muted", text: marks }]);
+          return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag" + (f.zone === "repo" || f.zone === "temp" || f.zone === "cache" || f.zone === "agent" ? "" : f.writes > 0 ? " bad" : ""), text: f.zone }) }, { class: "num", text: num(f.reads) }, { class: "num", text: num(f.writes) }, { class: "muted", text: fileMarks(f).join(", ") }]);
         })
-      )])
+      )]) : nothing("No file matches the filter.")
     );
-  }
-  var controls = el("div", { class: "controls" }, [
-    el("select", { "aria-label": "Which files", onchange: function (e) { state.fileMode = e.target.value; draw(); } }, [
-      el("option", { value: "written", text: "Written, created or deleted", selected: state.fileMode === "written" }),
-      el("option", { value: "all", text: "All files touched", selected: state.fileMode === "all" })
-    ]),
-    el("select", { "aria-label": "Location", onchange: function (e) { state.fileZone = e.target.value; draw(); } }, [el("option", { value: "", text: "Everywhere" })].concat(Object.keys(zones).sort().map(function (z) { return el("option", { value: z, text: z, selected: state.fileZone === z }); }))),
-    el("input", { type: "search", placeholder: "Filter by path", "aria-label": "Filter by path", value: state.fileFilter, oninput: function (e) { state.fileFilter = e.target.value; draw(); } })
-  ]);
-  draw();
-  return card("Files", [controls, host]);
+    return countText(rows.length, activity.files.length, "file(s)");
+  });
 }
 
 function changesCard(run) {
   var changes = run.changes || [];
-  var body = [];
-  if (!changes.length) body.push(el("div", { class: "muted", text: "The working tree is the same as before the run." }));
-  else body.push(el("div", { class: "scroll" }, [table([{ label: "", fit: true }, { label: "File" }], changes.map(function (c) {
-    return row([{ class: "fit", node: el("span", { class: "tag", text: c.status }) }, { class: "path", text: (c.oldPath ? c.oldPath + " → " : "") + c.path }]);
-  }))]));
+  var extra = [];
   if (run.hasPatch) {
     var pre = el("pre", { class: "patch mono", hidden: true });
     var btn = el("button", { class: "small", style: "margin-top:10px", text: "Show the diff", onclick: function () {
@@ -377,9 +569,75 @@ function changesCard(run) {
         pre.hidden = false; btn.textContent = "Hide the diff";
       });
     } });
-    body.push(btn, pre);
+    extra = [btn, pre];
   }
-  return card("Changes in the repository (" + changes.length + ")", body);
+  var section = liveCard("Changes in the repository", null, function (host) {
+    var rows = changes.filter(function (c) { return matches(c.status + " " + (c.oldPath || "") + " " + c.path, state.run.q); });
+    host.replaceChildren(!changes.length ? nothing("The working tree is the same as before the run.") : rows.length ? el("div", { class: "scroll" }, [table([{ label: "", fit: true }, { label: "File" }], rows.map(function (c) {
+      return row([{ class: "fit", node: el("span", { class: "tag", text: c.status }) }, { class: "path", text: (c.oldPath ? c.oldPath + " → " : "") + c.path }]);
+    }))]) : nothing("No change matches the filter."));
+    return countText(rows.length, changes.length, "file(s)");
+  });
+  extra.forEach(function (n) { section.appendChild(n); });
+  return section;
+}
+
+function eventRow(e) {
+  return row([{ class: "muted fit", text: clock(e.ts) }, { class: "fit", node: el("span", { class: "tag", text: eventLabel(e) }) }, { class: "detail mono", text: clip(eventDetail(e), 600) }]);
+}
+
+/* The event log is filtered on the server: a run can hold far more events than a page should. */
+function eventsCard(run) {
+  var chips = el("div", { class: "chips" }, EVENT_KINDS.map(function (k) {
+    var b = el("button", { class: "chip", "aria-pressed": state.run.kinds[k.key] ? "true" : "false", onclick: function () {
+      state.run.kinds[k.key] = !state.run.kinds[k.key];
+      b.setAttribute("aria-pressed", state.run.kinds[k.key] ? "true" : "false");
+      redrawAll();
+    } }, [el("i", { style: "background:" + k.color }), k.label]);
+    return b;
+  }));
+  var timer = null;
+  function query(offset) {
+    var r = state.run;
+    var kinds = EVENT_KINDS.map(function (k) { return k.key; }).filter(function (k) { return r.kinds[k]; });
+    var parts = ["offset=" + offset, "limit=" + PAGE_SIZE];
+    if (kinds.length) parts.push("kinds=" + kinds.join(","));
+    if (r.q) parts.push("q=" + encodeURIComponent(r.q));
+    if (r.from !== null) { parts.push("from=" + encodeURIComponent(new Date(r.from).toISOString())); parts.push("to=" + encodeURIComponent(new Date(r.to).toISOString())); }
+    return parts.join("&");
+  }
+  function load(offset, redraw) {
+    var key = query(0);
+    state.run.loading = true;
+    getJson("/api/runs/" + encodeURIComponent(run.id) + "/events?" + query(offset)).then(function (log) {
+      if (state.selected !== run.id || query(0) !== key) return;
+      state.run.loading = false;
+      state.run.events = offset && state.run.events ? { total: log.total, matched: log.matched, events: state.run.events.events.concat(log.events) } : log;
+      state.run.eventsKey = key;
+      redraw();
+    }).catch(function () { state.run.loading = false; });
+  }
+  var section = liveCard("Event log", el("div", { class: "controls" }, [chips]), function (host) {
+    var key = query(0);
+    function redraw() { section.querySelector(".n").textContent = paint(host); }
+    if (state.run.eventsKey !== key) {
+      clearTimeout(timer);
+      timer = setTimeout(function () { load(0, redraw); }, state.run.events ? 200 : 0);
+    }
+    return paint(host);
+  });
+  function paint(host) {
+    var log = state.run.events;
+    if (!log) { host.replaceChildren(nothing("Loading…")); return ""; }
+    var body = [];
+    if (!log.total) body.push(nothing("No events were traced for this run."));
+    else if (!log.events.length) body.push(nothing("No event matches the filter."));
+    else body.push(el("div", { class: "scroll feed", style: "max-height:520px" }, [table([{ label: "Time", fit: true }, { label: "Event", fit: true }, { label: "Detail" }], log.events.map(eventRow))]));
+    if (log.events.length < log.matched) body.push(el("button", { class: "small", style: "margin-top:10px", text: "Show " + Math.min(PAGE_SIZE, log.matched - log.events.length) + " more", onclick: function () { load(log.events.length, function () { section.querySelector(".n").textContent = paint(host); }); } }));
+    host.replaceChildren.apply(host, body);
+    return countText(log.matched, log.total, "event(s)") + (log.events.length < log.matched ? ", " + num(log.events.length) + " shown" : "");
+  }
+  return section;
 }
 
 /* ---------- detail ---------- */
@@ -388,7 +646,7 @@ function renderFinished(run) {
   var out = [];
   out.push(el("div", { style: "display:flex;gap:12px;align-items:center;flex-wrap:wrap" }, [el("h2", { text: m.agent.name + (m.run.name ? " · " + m.run.name : "") }), riskBadge(run), m.run.exitCode !== 0 ? el("span", { class: "tag bad", text: "exit code " + m.run.exitCode }) : el("span", { class: "tag ok", text: "exit code 0" })]));
   out.push(el("div", { class: "sub", text: new Date(m.run.timestamp).toLocaleString() + " · ran for " + duration(m.run.durationMs) + " · in " + m.repo.root }));
-  out.push(el("div", { class: "cmd", text: quote(m.agent.command) }));
+  out.push(el("div", { class: "cmd", text: commandLine(m.agent.command) }));
 
   out.push(el("div", { class: "tiles" }, [
     tile("Files changed in repo", s.filesChanged),
@@ -407,34 +665,43 @@ function renderFinished(run) {
 
   if (m.warnings && m.warnings.length) out.push(card("Warnings (" + m.warnings.length + ")", [el("ul", { class: "plain warn" }, m.warnings.map(function (w) { return el("li", { text: w }); }))]));
 
-  out.push(card("Activity over time", [timelineChart(run.timeline)]));
-  out.push(el("div", { class: "cols" }, [postureCard(m, a), coverageCard(m)]));
-
-  if (run.toolCalls && run.toolCalls.length) {
-    out.push(card("Tool calls reported by the agent (" + run.toolCalls.length + ")", [el("div", { class: "scroll" }, [table(
-      [{ label: "Time", fit: true }, { label: "Tool", fit: true }, { label: "What" }, { label: "Approval" }],
-      run.toolCalls.map(function (c) {
-        return row([{ class: "muted fit", text: c.ts ? clock(c.ts) : "" }, { class: "fit", node: el("span", null, [c.tool, c.subagent ? el("span", { class: "tag", style: "margin-left:6px", text: "sub-agent" }) : null, c.failed ? el("span", { class: "tag bad", style: "margin-left:6px", text: "failed" }) : null]) }, { class: "detail mono", text: c.detail }, { class: "muted", text: (c.decision || "") + (c.sandboxed ? " · sandboxed" : "") }]);
-      })
-    )])]));
+  if (a) {
+    var outside = outsideWrites(a.files.slice());
+    var sensitive = m.sensitiveWrites || [];
+    var changed = {};
+    (run.changes || []).forEach(function (c) { changed[m.repo.root + "/" + c.path] = c.status; });
+    var findings = [];
+    if (sensitive.length) findings.push(card("Instructions, settings and startup files written (" + sensitive.length + ")", [table([{ label: "Path" }, { label: "Why it matters" }, { label: "" }], sensitive.map(function (x) {
+      return row([{ class: "path", text: x.path }, sensitiveLabel(x.category), { class: "muted", text: changed[x.path] ? changed[x.path] + " in the repository, see the diff below" : "" }]);
+    }))]));
+    if (a.secrets && a.secrets.length) findings.push(card("Secrets touched (" + a.secrets.length + ")", [table([{ label: "Path" }, { label: "Kind" }, { label: "Access" }], a.secrets.map(function (x) { return row([{ class: "path", text: x.path }, x.category, x.access]); }))]));
+    if (outside.length) findings.push(card("Written outside the repository (" + outside.length + ")", [el("div", { class: "scroll" }, [table([{ label: "Path" }, { label: "Where" }, { label: "Writes", num: true }, { label: "" }], outside.map(function (f) {
+      return row([{ class: "path", text: f.path }, { node: el("span", { class: "tag bad", text: f.zone }) }, { class: "num", text: num(f.writes) }, { class: "muted", text: fileMarks(f).join(", ") }]);
+    }))])]));
+    if (a.listeners && a.listeners.length) findings.push(card("Ports opened for incoming connections (" + a.listeners.length + ")", [table([{ label: "Address" }, { label: "Port", num: true }, { label: "" }], a.listeners.map(function (x) { return row([{ class: "mono", text: x.address }, { class: "num", text: x.port }, { node: el("span", { class: "tag " + (x.exposed ? "bad" : "ok"), text: x.exposed ? "reachable from other machines" : "this machine only" }) }]); }))]));
+    if (a.background && a.background.length) findings.push(card("Processes that outlived the agent (" + a.background.length + ")", [table([{ label: "Program" }, { label: "PID", num: true }, { label: "Ran on for", num: true }], a.background.map(function (x) { return row([{ class: "mono", text: x.program }, { class: "num", text: x.pid }, { class: "num", text: duration(x.seconds * 1000) }]); }))]));
+    out.push(el("h2", { class: "group", text: "Needs a look" }));
+    if (findings.length) findings.forEach(function (f) { out.push(f); });
+    else out.push(card("Nothing flagged", [nothing("No instruction, settings or startup files were written, no secrets were touched, and nothing was written outside the repository.")]));
+    out.push(el("h2", { class: "group", text: "Everything the agent did" }));
   }
 
+  out.push(el("div", { class: "cols" }, [postureCard(m, a), coverageCard(m)]));
+
+  var filterNote = el("span", { class: "muted", style: "font-size:12.5px" });
+  out.push(el("div", { class: "runfilter" }, [
+    el("input", { type: "search", id: "runq", placeholder: "Filter this run: a path, a command, an address… (-word leaves out)", "aria-label": "Filter this run", value: state.run.q, oninput: function (e) { state.run.q = e.target.value; filterNote.textContent = state.run.q ? "Applies to every table below" : ""; redrawAll(); } }),
+    filterNote
+  ]));
+
+  var events = a ? eventsCard(run) : null;
+  if (a) out.push(card("Activity over time", [timelineChart(run.timeline, function () { redrawAll(); events.scrollIntoView({ behavior: "smooth", block: "nearest" }); })]));
+  if (events) out.push(events);
+  if (run.toolCalls && run.toolCalls.length) out.push(toolCallsCard(run.toolCalls));
   out.push(changesCard(run));
 
   if (a) {
-    if (a.secrets && a.secrets.length) out.push(card("Secrets touched (" + a.secrets.length + ")", [table([{ label: "Path" }, { label: "Kind" }, { label: "Access" }], a.secrets.map(function (x) { return row([{ class: "path", text: x.path }, x.category, x.access]); }))]));
-    if (m.sensitiveWrites && m.sensitiveWrites.length) out.push(card("Sensitive writes (" + m.sensitiveWrites.length + ")", [table([{ label: "Path" }, { label: "Kind" }], m.sensitiveWrites.map(function (x) { return row([{ class: "path", text: x.path }, x.category]); }))]));
-    if (a.listeners && a.listeners.length) out.push(card("Ports opened for incoming connections (" + a.listeners.length + ")", [table([{ label: "Address" }, { label: "Port", num: true }, { label: "" }], a.listeners.map(function (x) { return row([{ class: "mono", text: x.address }, { class: "num", text: x.port }, { node: el("span", { class: "tag " + (x.exposed ? "bad" : "ok"), text: x.exposed ? "reachable from other machines" : "this machine only" }) }]); }))]));
-    if (a.background && a.background.length) out.push(card("Processes that outlived the agent (" + a.background.length + ")", [table([{ label: "Program" }, { label: "PID", num: true }, { label: "Ran on for", num: true }], a.background.map(function (x) { return row([{ class: "mono", text: x.program }, { class: "num", text: x.pid }, { class: "num", text: duration(x.seconds * 1000) }]); }))]));
-
-    var commands = a.commands.slice().sort(function (x, y) { return y.count - x.count; });
-    var net = a.network.slice().sort(function (x, y) { return (x.local === y.local) ? y.count - x.count : (x.local ? 1 : -1); });
-    out.push(el("div", { class: "cols" }, [
-      card("Commands (" + commands.length + " distinct)", [el("div", { class: "scroll" }, [table([{ label: "Runs", num: true }, { label: "Command" }], commands.map(function (c) { return row([{ class: "num", text: num(c.count) }, { class: "detail mono", text: clip(quote(c.argv), 400) }]); }))])]),
-      card("Network (" + net.length + " endpoints)", [net.length ? el("div", { class: "scroll" }, [table([{ label: "Endpoint" }, { label: "" }, { label: "Connections", num: true }], net.map(function (n) {
-        return row([{ class: "detail mono", text: n.address + (n.port !== undefined ? ":" + n.port : "") }, { node: el("span", { class: "tag " + (n.daemon ? "bad" : ""), text: n.daemon ? "daemon: " + n.daemon : n.local ? "local" : "remote" }) }, { class: "num", text: num(n.count) }]);
-      }))]) : el("div", { class: "muted", text: "No connections were made." })])
-    ]));
+    out.push(el("div", { class: "cols" }, [commandsCard(a), networkCard(a)]));
     out.push(filesCard(a));
   }
   return out;
@@ -450,18 +717,102 @@ function renderRecording(run) {
     tile("Commands run", live.counts.commands), tile("File reads", live.counts.reads), tile("File writes", live.counts.writes), tile("Connections", live.counts.network)
   ]));
   var recent = live.recent.slice().reverse();
-  out.push(card("Latest events", [el("div", { class: "scroll feed", style: "max-height:560px" }, [table([{ label: "Time", fit: true }, { label: "Event", fit: true }, { label: "Detail" }], recent.map(function (e) {
-    var what = e.kind === "exec" ? "command" : e.kind === "open" ? (e.write ? "write" : "read") : e.kind;
-    var detail = e.kind === "exec" ? quote(e.argv) : e.kind === "connect" || e.kind === "listen" ? e.address + (e.port !== undefined ? ":" + e.port : "") : e.kind === "rename" ? e.from + " → " + e.to : e.kind === "exit" ? e.program + (e.signal ? " killed by " + e.signal : " exited with " + e.code) : (e.path || e.tool || e.program || "");
-    return row([{ class: "muted fit", text: clock(e.ts) }, { class: "fit", node: el("span", { class: "tag", text: what }) }, { class: "detail mono", text: detail }]);
-  }))])]));
+  out.push(card("Latest events", [el("div", { class: "scroll feed", style: "max-height:560px" }, [table([{ label: "Time", fit: true }, { label: "Event", fit: true }, { label: "Detail" }], recent.map(eventRow))])]));
   return out;
+}
+
+function gettingStarted() {
+  return el("div", { class: "start" }, [
+    el("h2", { text: "No runs recorded yet" }),
+    el("p", { class: "muted", text: "Trackhound records what an AI coding agent does when the agent is started through it." }),
+    el("ol", null, [
+      el("li", null, ["Record every session of the agents installed here, from now on:", el("code", { class: "mono", text: "trackhound setup" }), el("button", { class: "link", text: "or choose the agents under Agents and settings", onclick: function () { show("settings"); } })]),
+      el("li", null, ["Or record a single run by putting trackhound run in front of the agent's command:", el("code", { class: "mono", text: "trackhound run -- claude" })]),
+      el("li", { text: "Leave this page open. A run appears here while it is recording, and in full when the agent exits." })
+    ]),
+    el("p", { class: "muted", text: "This dashboard looks in: " + [state.store].concat(state.dirs).filter(Boolean).join(", ") })
+  ]);
+}
+
+/* ---------- agents and settings ---------- */
+function change(what, url, body) {
+  state.saving = what; state.saveError = ""; renderDetail();
+  postJson(url, body).then(function (system) { state.saving = ""; setSystem(system, true); }).catch(function (e) { state.saving = ""; state.saveError = e.message; renderDetail(); });
+}
+function renderSettings() {
+  var sys = state.system;
+  if (!sys) return [el("div", { class: "empty", text: "Loading…" })];
+  var out = [el("div", null, [
+    el("h2", { text: "Agents and settings" }),
+    el("div", { class: "muted", text: sys.manage ? "Changes made here apply to this machine and this user." : "This dashboard is read-only. The commands below make the same changes; start it with trackhound dashboard --manage to switch things here." })
+  ])];
+  if (state.saveError) out.push(card("Could not save", [el("div", { class: "warn", text: state.saveError })]));
+
+  var agentRows = sys.agents.map(function (a) {
+    var command = "trackhound agents " + (a.recording ? "disable " : "enable ") + a.name;
+    var control = sys.manage
+      ? el("button", { class: "switch", "aria-pressed": a.recording ? "true" : "false", disabled: state.saving === "agent:" + a.name ? "" : null, text: a.recording ? "Recording · turn off" : "Not recorded · turn on", onclick: function () { change("agent:" + a.name, "/api/agents/" + encodeURIComponent(a.name), { recording: !a.recording }); } })
+      : el("span", null, [el("span", { class: "tag " + (a.recording ? "ok" : ""), text: a.recording ? "recording" : "not recorded" }), " ", el("code", { class: "mono", text: command })]);
+    return row([{ class: "mono", text: a.name }, { class: "path", text: a.path || "not installed any more" }, { node: control }]);
+  });
+  var agentNotes = [el("div", { class: "note", text: "A recorded agent runs as before; every session started from a new shell is recorded with its files, commands and connections. One call without recording: TRACKHOUND_OFF=1 in front of the command." })];
+  if (sys.agents.some(function (a) { return a.recording; }) && !sys.pathReady) agentNotes.push(el("div", { class: "note warn" }, ["The recorders are not on the PATH of new shells yet. Add this directory at the front of PATH: ", el("code", { class: "mono", text: sys.wrappers })]));
+  out.push(card("Agents on this machine", [sys.agents.length ? table([{ label: "Agent" }, { label: "Program" }, { label: "Every session" }], agentRows) : nothing(sys.platform === "linux" ? "No known agent is installed for this user." : "Automatic recording needs Linux.")].concat(agentNotes)));
+
+  var known = {};
+  state.runs.forEach(function (r) { known[r.id] = true; });
+  var open = sys.sessions.filter(function (x) { return !x.recorded; }).length;
+  out.push(card("Sessions running now (" + sys.sessions.length + ")", [
+    sys.sessions.length ? el("div", { class: "scroll" }, [table([{ label: "Agent" }, { label: "PID", num: true }, { label: "Directory" }, { label: "Started" }, { label: "" }], sys.sessions.map(function (x) {
+      var mark = x.recorded
+        ? (known[x.runId] ? el("button", { class: "link", text: "recorded · open", onclick: function () { show("runs"); select(x.runId); } }) : el("span", { class: "tag ok", text: "recorded" }))
+        : el("span", { class: "tag bad", text: "not recorded" });
+      return row([{ class: "mono", text: x.agent }, { class: "num", text: x.pid }, { class: "path", text: x.cwd || "" }, when(x.startedAt), { node: mark }]);
+    }))]) : nothing("No agent is running."),
+    open ? el("div", { class: "note", text: open + " session(s) were started before recording was on, or outside it. A running session cannot be picked up: it is recorded from its next start." }) : null
+  ]));
+
+  var keep = [0, 7, 30, 90, 180, 365];
+  if (keep.indexOf(sys.settings.retentionDays) < 0) keep.push(sys.settings.retentionDays);
+  function keepText(d) { return d ? d + " days" : "Forever"; }
+  out.push(card("History", [
+    el("dl", { class: "kv" }, [
+      el("dt", { text: "Records are kept" }),
+      el("dd", null, [sys.manage
+        ? el("select", { "aria-label": "Records are kept", disabled: state.saving === "settings" ? "" : null, onchange: function (e) { change("settings", "/api/settings", { retentionDays: Number(e.target.value) }); } }, keep.map(function (d) { return option(String(d), keepText(d), String(sys.settings.retentionDays)); }))
+        : el("span", null, [keepText(sys.settings.retentionDays) + " ", el("code", { class: "mono", text: "trackhound settings --keep-days 30" })])]),
+      el("dt", { text: "Automatic recordings" }), el("dd", { class: "path", text: sys.store }),
+      el("dt", { text: "Runs recorded by hand" }), el("dd", { class: "path", text: state.dirs.length ? state.dirs.map(function (d) { return d + "/.trackhound/runs"; }).join(", ") : "in the project they ran in, under .trackhound/runs" }),
+      el("dt", { text: "Recorded so far" }), el("dd", { text: num(state.runs.length) + " run(s)" + (state.runs.length ? ", the oldest from " + when(state.runs[state.runs.length - 1].timestamp) : "") })
+    ]),
+    el("div", { class: "note", text: "Older finished records are removed after each run. Everything stays on this machine." })
+  ]));
+  return [el("div", { class: "settings" }, out)];
+}
+function setSystem(system, force) {
+  var key = JSON.stringify(system);
+  var changed = key !== state.systemKey;
+  state.system = system; state.systemKey = key;
+  var on = system.agents.filter(function (a) { return a.recording; }).map(function (a) { return a.name; });
+  document.getElementById("navdot").className = on.length ? "on" : "";
+  document.getElementById("navtext").textContent = on.length ? "Recording " + on.join(", ") : "Agents and settings";
+  if (state.view === "settings" && (changed || force)) renderDetail();
+}
+function loadSystem() { return getJson("/api/system").then(function (s) { setSystem(s, false); }).catch(function () {}); }
+function show(view) {
+  state.view = view;
+  document.getElementById("navsettings").setAttribute("aria-current", view === "settings" ? "true" : "false");
+  if (view === "settings") { history.replaceState(null, "", "#settings"); loadSystem(); window.scrollTo(0, 0); }
+  else if (state.selected) history.replaceState(null, "", "#" + state.selected);
+  renderList(); renderDetail();
 }
 
 function renderDetail() {
   var main = document.getElementById("main");
   var run = state.detail;
-  if (!run) { main.replaceChildren(el("div", { class: "empty", text: state.runs.length ? "Select a run." : "No runs recorded yet. Record one with: trackhound run -- <agent command>" })); return; }
+  state.redraws = [];
+  if (state.view === "settings") { main.replaceChildren.apply(main, renderSettings()); return; }
+  if (!run) { main.replaceChildren(state.runs.length ? el("div", { class: "empty", text: "Select a run." }) : gettingStarted()); return; }
   var scroll = window.scrollY;
   main.replaceChildren.apply(main, (run.state === "recording" ? renderRecording(run) : renderFinished(run)).filter(Boolean));
   window.scrollTo(0, scroll);
@@ -469,7 +820,9 @@ function renderDetail() {
 
 /* ---------- loading ---------- */
 function select(id) {
-  if (state.selected !== id) { state.detail = null; state.detailKey = ""; state.fileFilter = ""; state.fileZone = ""; window.scrollTo(0, 0); }
+  state.view = "runs";
+  document.getElementById("navsettings").setAttribute("aria-current", "false");
+  if (state.selected !== id) { state.detail = null; state.detailKey = ""; state.run = freshRunState(); window.scrollTo(0, 0); }
   state.selected = id;
   if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
   renderList();
@@ -489,23 +842,41 @@ function loadDetail() {
 }
 function refresh() {
   return getJson("/api/runs").then(function (body) {
-    state.runs = body.runs;
-    document.getElementById("dirs").textContent = "Runs recorded under " + body.dirs.join(", ");
+    var first = state.dirs.length === 0;
+    state.runs = body.runs; state.dirs = body.dirs; state.store = body.store;
+    var dirs = document.getElementById("dirs");
+    var places = [body.store].concat(body.dirs).filter(Boolean);
+    dirs.textContent = "Runs recorded under " + places.join(", ");
+    dirs.title = places.join("\n");
     document.getElementById("sync").textContent = body.runs.length + " run(s) · updated " + clock(new Date().toISOString());
     var known = state.runs.some(function (r) { return r.id === state.selected; });
     if (!known) state.selected = state.runs.length ? state.runs[0].id : null;
+    renderListFilters();
     renderList();
     var current = state.runs.filter(function (r) { return r.id === state.selected; })[0];
-    if (!state.detail || !known || (current && state.detail.state !== current.state) || (current && current.state === "recording")) loadDetail();
+    if (state.view === "settings") { if (first) renderDetail(); return; }
+    if (first || !state.detail || !known || (current && state.detail.state !== current.state) || (current && current.state === "recording")) loadDetail();
   }).catch(function () {
     document.getElementById("sync").textContent = "Cannot reach the dashboard server";
   });
 }
-state.selected = decodeURIComponent(location.hash.slice(1)) || null;
-window.addEventListener("hashchange", function () { var id = decodeURIComponent(location.hash.slice(1)); if (id && id !== state.selected) select(id); });
+if (location.hash === "#settings") state.view = "settings";
+else state.selected = decodeURIComponent(location.hash.slice(1)) || null;
+document.getElementById("navsettings").addEventListener("click", function () { show(state.view === "settings" ? "runs" : "settings"); if (state.view === "runs") loadDetail(); });
+document.getElementById("navsettings").setAttribute("aria-current", state.view === "settings" ? "true" : "false");
+window.addEventListener("hashchange", function () {
+  if (location.hash === "#settings") { if (state.view !== "settings") show("settings"); return; }
+  var id = decodeURIComponent(location.hash.slice(1)); if (id && (id !== state.selected || state.view !== "runs")) select(id);
+});
+loadSystem();
+setInterval(function () { if (!state.saving) loadSystem(); }, 5000);
+window.addEventListener("mouseup", function () { /* a drag that ends outside the chart still ends */ });
 refresh();
 setInterval(refresh, 2000);
 </script>
 </body>
 </html>
 `;
+
+/** The page, with the source of the shared filter functions put into its script. */
+export const PAGE = TEMPLATE.replace("/*FILTERS*/", () => PAGE_FUNCTIONS.map((fn) => fn.toString()).join("\n"));

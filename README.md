@@ -73,6 +73,37 @@ and `trackhound run` exits with the agent's exit code.
 
 ---
 
+## Monitor every agent session
+
+To record every session of the agents on a machine, without changing how
+anybody starts them:
+
+```bash
+npm install -g trackhound
+trackhound setup                        # records claude, codex, … whichever are installed
+trackhound dashboard --manage --open    # look at it, and switch agents on and off
+```
+
+`trackhound setup` finds the agents installed for your user and puts a small
+wrapper in front of each (in `~/.local/share/trackhound/bin`, first on the
+`PATH` of new shells). From then on `claude`, `codex` and the others start
+exactly as before and every session is recorded: nothing is printed, the
+exit status is the agent's, and the prompt returns as soon as the agent
+exits. No root, no daemon. Add `--dashboard` to also keep the dashboard
+running as a systemd user service.
+
+- **Sessions already running** cannot be picked up (attaching to a running
+  process needs root on most systems); they are recorded from their next
+  start. The dashboard lists running sessions and marks which are recorded.
+- **History** is kept in `~/.local/share/trackhound/runs`, outside your
+  projects, forever by default. `trackhound settings --keep-days 30` (or the
+  dashboard) removes finished records older than that after each run.
+- **One call without recording:** `TRACKHOUND_OFF=1 claude …`.
+- **Programs that do not use your shell's `PATH`** (a systemd service, a cron
+  job with its own `PATH`) are not recorded; start those through
+  `trackhound run --auto -- <command>`.
+- **Undo:** `trackhound agents disable --all`.
+
 ## Example report
 
 From a real Claude Code session asked to fix a failing test:
@@ -218,11 +249,22 @@ trackhound run [options] -- <command>   Record a session
     -n, --name <name>      Name the run
     -a, --agent <agent>    Agent name for the report (default: the command name)
     --no-trace             Do not trace syscalls; record the git diff only
+    --store <where>        "project" (default: .trackhound/ in the project) or
+                           "central" (~/.local/share/trackhound/runs)
+    -q, --quiet            Print nothing: the terminal belongs to the agent
+    --auto                 As the wrappers run it: quiet, central store, and
+                           return as soon as the agent exits
+trackhound setup [--dashboard]          Record every installed agent, in one step
+trackhound agents                       Agents installed, recorded and running now
+trackhound agents enable <name...>      Record every session of these commands
+trackhound agents disable <name...|--all>
+trackhound settings [--keep-days <n>]   How long records are kept (0 = forever)
 trackhound report [run-id]              Show a report (default: latest run)
     --html                 Write the HTML report and print its path
     --json                 Print the manifest
 trackhound list [--json]                List recorded runs
-trackhound dashboard [options]          Serve a read-only web view of the recorded runs
+trackhound dashboard [options]          Serve a web view of the recorded runs
+    --manage               Let the page switch agents on and off and change settings
     -p, --port <port>      Port to listen on (default: 8796)
     --host <address>       Address to bind to (default: 127.0.0.1)
     -d, --dir <path...>    Directories to look for runs in, with the
@@ -231,19 +273,54 @@ trackhound dashboard [options]          Serve a read-only web view of the record
 
 ### Dashboard
 
-`trackhound dashboard` shows the recorded runs in the browser: risk, an
-activity timeline, the agent's permissions and sandbox, tool calls, the
-repository diff, commands, network endpoints and files. A run that is still
-going is listed as "Recording" with a live feed of its latest events.
-
-Point it at a directory that holds several repositories to see all of their
-runs in one place:
+The dashboard is part of the package: there is nothing extra to install or
+configure.
 
 ```
-trackhound dashboard --dir ~/code
+npm install -g trackhound
+cd my-project
+trackhound run -- claude        # record a run (any agent command works)
+trackhound dashboard --open     # look at it in the browser
 ```
 
-The dashboard only reads the records and changes nothing. Records contain
+`trackhound dashboard` serves a page on `http://127.0.0.1:8796` showing every
+run recorded on this machine: the automatic recordings in
+`~/.local/share/trackhound/runs` and the runs recorded by hand in projects
+(Trackhound keeps a list of those directories in
+`~/.local/state/trackhound/repos.json`, paths only), so the command works
+from anywhere. A run that is still going is listed as
+"Recording" with a live feed of its latest events.
+
+What you can do there:
+
+- **Find a run:** search the list by agent, command or repository, and filter
+  it by risk, agent, finding, repository and time (today, the last 7 days,
+  or between any two times). Runs are grouped by day.
+- **Agents and settings:** which agents are installed and recorded, which
+  sessions are running right now and whether each is recorded, and how long
+  history is kept. With `--manage` these are switches; without it the page
+  shows the command for each change.
+- **Filter inside a run:** one search box narrows every table at once (tool
+  calls, changes, commands, network, files, events). Several words must all
+  match; `-word` leaves matches out, as in `.json -.claude`.
+- **Read the event log:** every traced command, file read, file write and
+  connection in time order, filtered by kind. Click or drag across the
+  timeline to see only the events of that time.
+- **Narrow the files:** only read, written, created, possibly created or
+  deleted; by location; sorted by writes, reads or path.
+
+| Option | |
+|---|---|
+| `--open` | Open the page in the browser (`$BROWSER`, else the system default) |
+| `-p, --port <port>` | Port to listen on (default 8796) |
+| `--host <address>` | Address to bind to (default 127.0.0.1) |
+| `-d, --dir <path...>` | For runs recorded by hand, only look in these directories and the directories directly inside them |
+| `--manage` | Let the page switch the recording of agents on and off and change how long history is kept |
+
+Without `--manage` the dashboard only reads the records and changes nothing.
+With it, anyone who can open the page can change those two things (never
+the records themselves), so use it only where you trust everyone who can
+reach the page. Records contain
 command lines and file paths, so it binds to localhost by default; to open
 it from other devices, put it behind something private (a VPN or an
 authenticated reverse proxy) rather than binding it to a public address.

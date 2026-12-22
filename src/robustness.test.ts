@@ -156,6 +156,21 @@ describe("writes that deserve a reviewer's attention", () => {
     ]);
   });
 
+  it("does not flag files an agent keeps deeper in its own state, such as synced plugins", () => {
+    const a = collect([
+      write("/home/u/.claude/CLAUDE.md"),
+      write("/home/u/.codex/AGENTS.md"),
+      write("/home/u/.claude/plugins/synced/abc/.staging/1/fast/AGENTS.md"),
+      write("/home/u/.claude/plugins/cache/x/.claude/settings.json"),
+      write("/home/u/.config/opencode/opencode.json"),
+    ]);
+    expect(sensitiveWrites(a, ctx).map((s) => [s.category, s.path.replace("/home/u/", "")])).toEqual([
+      ["agent-instructions", ".claude/CLAUDE.md"],
+      ["agent-instructions", ".codex/AGENTS.md"],
+      ["agent-config", ".config/opencode/opencode.json"],
+    ]);
+  });
+
   it("does not flag reads of those files", () => {
     const a = collect(['1 1.0 openat(AT_FDCWD</home/u/proj>, "/home/u/.bashrc", O_RDONLY) = 3</home/u/.bashrc>']);
     expect(sensitiveWrites(a, ctx)).toEqual([]);

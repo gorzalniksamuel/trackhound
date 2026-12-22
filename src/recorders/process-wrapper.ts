@@ -23,7 +23,7 @@ export class ProcessWrapper {
    */
   spawn(
     argv: string[],
-    options: { cwd: string; viaTracer: boolean; onAgentExited?: () => void }
+    options: { cwd: string; viaTracer: boolean; env?: NodeJS.ProcessEnv; onAgentExited?: () => void }
   ): Promise<number> {
     this.viaTracer = options.viaTracer;
 
@@ -32,6 +32,7 @@ export class ProcessWrapper {
       // interactive agents behave exactly as they do without trackhound.
       this.child = spawn(argv[0], argv.slice(1), {
         cwd: options.cwd,
+        env: options.env ?? process.env,
         stdio: "inherit",
         shell: false,
       });

@@ -14,6 +14,17 @@ export interface TrackhoundOptions {
   agent?: string;
   /** Set false to run without the syscall tracer (git diff only) */
   trace?: boolean;
+  /** Where the record is kept: in the project (default) or in the user's own store */
+  store?: "project" | "central";
+  /** Print nothing: the terminal belongs to the agent */
+  quiet?: boolean;
+  /**
+   * For agents recorded automatically. The agent's exit is reported through
+   * `onAgentDone` as soon as it happens; processes it left running are
+   * neither waited for in the foreground nor stopped.
+   */
+  detach?: boolean;
+  onAgentDone?: (exitCode: number) => void;
 }
 
 export interface RunResult {
