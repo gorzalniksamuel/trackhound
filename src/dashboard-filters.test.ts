@@ -183,3 +183,65 @@ describe("the page", () => {
     expect(PAGE).toContain("trackhound run -- ");
   });
 });
+
+import { storyOf, filterFiles as filesFor, runSummaryLine } from "./dashboard/filters.js";
+
+describe("the story of a run", () => {
+  const messages = [
+    { ts: "2026-12-20T10:00:00.000Z", role: "user", text: "add tests" },
+    { ts: "2026-12-20T10:00:09.000Z", role: "assistant", text: "Done." },
+  ];
+  const toolCalls = [
+    { ts: "2026-12-20T10:00:02.000Z", tool: "Edit", detail: "/repo/a.test.js", failed: false },
+    { ts: "2026-12-20T10:00:04.000Z", tool: "Bash", detail: "npm test", failed: true },
+  ];
+  const commandRuns = [
+    { id: 1, pid: 5, argv: ["sh", "-c", "hook"], startedAt: "2026-12-20T10:00:01.000Z", origin: "agent" },
+    { id: 2, pid: 6, argv: ["bash", "-c", "npm test"], startedAt: "2026-12-20T10:00:05.000Z", origin: "tool", toolCall: 1 },
+  ];
+
+  it("puts prompts, tool calls and replies in time order, each command under the call that asked for it", () => {
+    const story = storyOf(messages, toolCalls, commandRuns);
+    expect(story.map((s) => s.kind)).toEqual(["prompt", "tool", "tool", "reply"]);
+    expect(story[1].commands).toEqual([]);
+    expect(story[2].commands.map((c: any) => c.id)).toEqual([2]);
+    expect(story[2].call.tool).toBe("Bash");
+  });
+
+  it("leaves out what the agent started on its own, and lists commands by themselves when there is no log", () => {
+    expect(storyOf(messages, toolCalls, commandRuns).some((s) => s.kind === "command")).toBe(false);
+    const bare = storyOf(null, null, [{ id: 1, pid: 5, argv: ["ls"], startedAt: "2026-12-20T10:00:01.000Z" }]);
+    expect(bare.map((s) => s.kind)).toEqual(["command"]);
+    expect(storyOf(null, null, null)).toEqual([]);
+  });
+
+  it("says in a line what a command did", () => {
+    expect(runSummaryLine({ exit: { code: 0 }, durationMs: 1400, processes: 3, filesWritten: 2, filesRead: 1, writesOutsideRepo: 1, endpoints: ["1.2.3.4:443"], secrets: ["/h/.npmrc"] }))
+      .toBe("exit 0 · 1.4 s · 3 processes · wrote 2 files (1 outside the repository) · read 1 file · 1 remote endpoint · 1 credential file");
+    expect(runSummaryLine({ exit: { signal: "SIGKILL" }, durationMs: 90000, processes: 1, filesWritten: 0, filesRead: 0, writesOutsideRepo: 0, endpoints: [], secrets: [] }))
+      .toBe("killed by SIGKILL · 1 min 30 s");
+    expect(runSummaryLine({ processes: 1, filesWritten: 0, filesRead: 0, writesOutsideRepo: 0, endpoints: [], secrets: [] })).toBe("still running when the record ended");
+  });
+});
+
+describe("the agent's own housekeeping in the file list", () => {
+  const files = [
+    { path: "/repo/a.js", zone: "repo", reads: 0, writes: 1 },
+    { path: "/home/u/.claude/x.json", zone: "agent", reads: 0, writes: 1, internal: true },
+  ];
+  it("is left out unless asked for", () => {
+    expect(filesFor(files, {}).map((f) => f.path)).toEqual(["/repo/a.js"]);
+    expect(filesFor(files, { internal: "show" })).toHaveLength(2);
+    expect(filesFor(files, { internal: "only" }).map((f) => f.path)).toEqual(["/home/u/.claude/x.json"]);
+  });
+});
+
+describe("the run page shows the story, the commands' results and who touched what", () => {
+  it("carries the views for them", () => {
+    for (const text of ["What happened", "Asked for by the model", "Started by the agent on its own", "Agent housekeeping hidden", "storyCard(", "byText("]) {
+      expect(PAGE).toContain(text);
+    }
+    const script = /<script>([\s\S]*)<\/script>/.exec(PAGE)![1];
+    expect(() => new Function(script)).not.toThrow();
+  });
+});

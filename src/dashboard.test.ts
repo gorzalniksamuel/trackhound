@@ -191,10 +191,12 @@ describe("loading one run", () => {
       "activity.json": JSON.stringify({ commands: [{ argv: ["sh"], path: "/bin/sh", count: 1 }] }),
       "changes.json": JSON.stringify([{ status: "modified", path: "calc.py" }]),
       "tools.json": JSON.stringify([{ ts: null, tool: "Bash", detail: "ls", failed: false }]),
+      "conversation.json": JSON.stringify([{ ts: null, role: "user", text: "list the files" }]),
       "events.jsonl": event("2026-12-20T10:00:00.000Z", { kind: "exec", path: "/bin/sh", argv: ["sh"] }) + "\n",
     });
 
     const run = await loadRun([root], "2026-12-20T10-00-00_aaaaaa");
+    expect(run?.conversation).toEqual([{ ts: null, role: "user", text: "list the files" }]);
 
     expect(run?.state).toBe("finished");
     expect(run?.manifest?.agent.name).toBe("Claude Code");

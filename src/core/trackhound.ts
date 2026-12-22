@@ -16,6 +16,7 @@ import { snapshotTree, diffTrees, gitInfo, isGitRepo, existedBefore, FileChange 
 import {
   Activity,
   ActivityCollector,
+  attribute,
   classify,
   defaultZoneContext,
   writesOutsideRepo,
@@ -24,12 +25,13 @@ import {
   daemonSockets,
   sensitiveWrites,
 } from "./activity.js";
-import { detectAgent, assessPosture, Posture } from "../agents/profiles.js";
+import { detectAgent, assessPosture, Posture, AGENT_PROFILES } from "../agents/profiles.js";
 import { parseSessionLog, sessionLogFormat, SessionLog } from "../agents/transcripts.js";
 import { calculateRisk } from "./risk.js";
 import { rememberRepo, knownRepos } from "./registry.js";
 import { runDirFor, pruneRuns } from "./store.js";
 import { loadConfig } from "./config.js";
+import { markAttached, unmarkAttached } from "./sessions.js";
 import { ReportGenerator } from "../reports/report-generator.js";
 import { Coverage, RunManifest, RunResult, RunSummary, TrackhoundOptions } from "../types/index.js";
 
@@ -171,6 +173,52 @@ export class Trackhound {
     };
   }
 
+  /**
+   * Record a session that is already running. The tracer is attached by the
+   * caller (it may need more rights than this process has): `attachTracer`
+   * is given the log to write and answers with the tracer's process id, or
+   * null when it could not attach. The record is written when the tracer
+   * ends, which is when the session and everything it started have ended.
+   */
+  async recordAttached(agentArgv: string[], attachTracer: (traceLog: string) => Promise<number | null>): Promise<RunResult | null> {
+    const pid = this.options.attachedPid!;
+    await fs.mkdir(this.runDir, { recursive: true });
+    await fs.writeFile(path.join(this.runDir, "start.json"), JSON.stringify({
+      id: this.runId,
+      startedAt: this.startTime.toISOString(),
+      cwd: this.cwd,
+      command: agentArgv,
+      attachedPid: pid,
+    }, null, 2));
+    const traceLog = path.join(this.runDir, "trace.log");
+    const treeBefore = await snapshotTree(this.cwd, this.leftOut);
+
+    const tracerPid = await attachTracer(traceLog);
+    if (tracerPid === null) {
+      await fs.rm(this.runDir, { recursive: true, force: true });
+      return null;
+    }
+    await markAttached(pid, this.runId);
+    try {
+      while (isAlive(tracerPid)) await new Promise((resolve) => setTimeout(resolve, 500));
+    } finally {
+      await unmarkAttached(pid);
+    }
+
+    const tracer = detectTracer() ?? { bin: "strace", version: "strace", seccompBpf: false, killOnExit: false };
+    const treeAfter = treeBefore ? await snapshotTree(this.cwd, this.leftOut) : null;
+    const result = await this.finalize(agentArgv, 0, tracer, traceLog, treeBefore, treeAfter);
+    const { retentionDays } = await loadConfig();
+    if (retentionDays > 0) await pruneRuns(retentionDays, await knownRepos()).catch(() => 0);
+    return result;
+  }
+
+  /** Program names that are the agent itself, so its own launcher is not taken for a command it ran */
+  private agentPrograms(agentArgv: string[]): string[] {
+    const named = this.options.agent ? AGENT_PROFILES.find((p) => p.name === this.options.agent)?.binaries : undefined;
+    return named ?? detectAgent(agentArgv)?.binaries ?? [];
+  }
+
   /** Files the git snapshots could not take in */
   private leftOut = new Set<string>();
 
@@ -187,6 +235,12 @@ export class Trackhound {
     const durationMs = Date.now() - this.startTime.getTime();
     const warnings: string[] = [];
     const notes: string[] = [];
+    if (this.options.attachedPid) {
+      notes.push(
+        `The session was already running when recording began at ${this.startTime.toISOString()}: ` +
+          "what it did before that, including earlier changes to files, is not in this record."
+      );
+    }
     if (provisional) {
       notes.push(
         "Processes the agent left running were still going when this record was written. " +
@@ -218,7 +272,7 @@ export class Trackhound {
     // --- Everything else, from the kernel trace ---------------------------
     let activity: Activity | null = null;
     if (tracer) {
-      activity = await this.readActivity(traceLog, treeBefore);
+      activity = await this.readActivity(traceLog, treeBefore, this.agentPrograms(agentArgv));
       await fs.writeFile(path.join(this.runDir, "activity.json"), JSON.stringify(activity, null, 2));
       if (!provisional) await gzipInPlace(traceLog);
     } else {
@@ -243,10 +297,16 @@ export class Trackhound {
     }
 
     // --- The agent: who it is, how it was allowed to act, what it says it did
-    const ctx = defaultZoneContext(this.cwd);
     const profile = detectAgent(agentArgv);
+    const ctx = { ...defaultZoneContext(this.cwd), agentPrograms: profile?.binaries ?? [] };
     const posture: Posture | undefined = profile ? assessPosture(profile, agentArgv, process.env) : undefined;
     const session = activity ? await this.readSessionLog(activity) : null;
+    if (activity) {
+      // Which commands the model asked for, which were the agent's own, and
+      // what is merely the agent's housekeeping
+      attribute(activity, session?.log.toolCalls ?? null, ctx);
+      await fs.writeFile(path.join(this.runDir, "activity.json"), JSON.stringify(activity, null, 2));
+    }
     if (posture) applyEvidence(posture, session?.log ?? null, activity);
 
     if (posture?.unattended) {
@@ -275,7 +335,7 @@ export class Trackhound {
         warnings.push(`${activity.background.length} process(es) kept running after the agent exited`);
       }
       for (const s of activity.secrets) {
-        warnings.push(`Credential file opened (${s.access}): ${s.path}`);
+        warnings.push(`Credential file opened (${s.access}): ${s.path}${openedBy(activity, s.by)}`);
       }
       for (const d of daemonSockets(activity)) {
         warnings.push(`Talked to the ${d.daemon} daemon (${d.address}); what it did on the agent's behalf is outside the trace`);
@@ -314,6 +374,8 @@ export class Trackhound {
       remoteEndpoints: activity ? remoteEndpoints(activity).length : 0,
       daemonSockets: activity ? daemonSockets(activity).length : 0,
       ...(session ? { toolCalls: session.log.toolCalls.length } : {}),
+      ...(session?.log.messages.length ? { prompts: session.log.messages.filter((m) => m.role === "user" && !m.subagent).length } : {}),
+      ...(activity ? { internalFiles: activity.files.filter((f) => f.internal).length } : {}),
       sensitiveWrites: sensitive.length,
       exposedListeners: activity?.listeners.filter((l) => l.exposed).length ?? 0,
       backgroundProcesses: activity?.background.length ?? 0,
@@ -336,7 +398,7 @@ export class Trackhound {
         command: agentArgv,
         ...(posture ? { posture } : {}),
         ...(session
-          ? { session: { format: session.log.format, path: session.path, settings: session.log.settings } }
+          ? { session: { format: session.log.format, path: session.path, settings: session.log.settings, ...(session.log.usage ? { usage: session.log.usage } : {}) } }
           : {}),
       },
       repo: {
@@ -356,6 +418,10 @@ export class Trackhound {
 
     if (session) {
       await fs.writeFile(path.join(this.runDir, "tools.json"), JSON.stringify(session.log.toolCalls, null, 2));
+      // What was asked and answered, next to what was done
+      if (session.log.messages.length) {
+        await fs.writeFile(path.join(this.runDir, "conversation.json"), JSON.stringify(session.log.messages, null, 2));
+      }
     }
 
     const generator = new ReportGenerator({ manifest, activity, changes, toolCalls: session?.log.toolCalls ?? null });
@@ -386,28 +452,41 @@ export class Trackhound {
       } catch {
         continue;
       }
-      const log = parseSessionLog(sessionLogFormat(file)!, text);
+      // A resumed session's log also holds what happened before this run
+      const log = parseSessionLog(sessionLogFormat(file)!, text, this.startTime.getTime() - 2000);
       if (!merged) {
         merged = { path: file, log };
       } else if (log.format === merged.log.format) {
         merged.log.toolCalls.push(...log.toolCalls);
+        merged.log.messages.push(...log.messages);
         merged.log.settings = { ...log.settings, ...merged.log.settings };
+        if (log.usage) {
+          const sum = merged.log.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+          merged.log.usage = {
+            input: sum.input + log.usage.input,
+            output: sum.output + log.usage.output,
+            cacheRead: sum.cacheRead + log.usage.cacheRead,
+            cacheWrite: sum.cacheWrite + log.usage.cacheWrite,
+          };
+        }
       }
     }
     merged?.log.toolCalls.sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""));
+    merged?.log.messages.sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""));
     return merged;
   }
 
   /** Condense the trace into activity.json and write events.jsonl. */
-  private async readActivity(traceLog: string, treeBefore: string | null): Promise<Activity> {
-    const ctx = defaultZoneContext(this.cwd);
-    const collector = new ActivityCollector(ctx);
+  private async readActivity(traceLog: string, treeBefore: string | null, agentPrograms: string[] = []): Promise<Activity> {
+    const ctx = { ...defaultZoneContext(this.cwd), agentPrograms };
+    const collector = new ActivityCollector(ctx, this.options.attachedPid);
     const events = createWriteStream(path.join(this.runDir, "events.jsonl"));
 
     try {
       for await (const event of readTrace(traceLog, this.cwd)) {
         if (event.kind === "exec" && event.argv[3] === STDIO_LAUNCHER) continue; // ours, not the agent's
         collector.add(event);
+        if (event.kind === "spawn") continue; // who started whom is in activity.json, per command
 
         // events.jsonl is the readable timeline; the full, unfiltered record
         // stays in trace.log.gz. Skip device noise and reads of system files.
@@ -482,6 +561,29 @@ function applyEvidence(posture: Posture, log: SessionLog | null, activity: Activ
   }
 
   posture.unattended = (posture.approvals === "bypassed" || posture.approvals === "none") && posture.sandbox === "off";
+}
+
+/** " (opened by …)" for a finding, from the ids of the commands that touched the file. */
+function openedBy(activity: Activity, by: number[] | undefined): string {
+  if (!by?.length) return "";
+  const names = by.map((id) => {
+    if (id === 0) return "the agent itself";
+    const run = activity.commandRuns?.[id - 1];
+    const line = run ? run.argv.join(" ") : "a command";
+    const what = line.length > 60 ? line.slice(0, 60) + "…" : line;
+    return run?.origin === "agent" ? `${what} (started by the agent on its own)` : what;
+  });
+  return `, by ${names.slice(0, 3).join("; ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""}`;
+}
+
+/** Whether a process exists; one we may not signal (another user's) still does. */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: any) {
+    return error?.code === "EPERM";
+  }
 }
 
 const STDIO_LAUNCHER = "trackhound-stdio";

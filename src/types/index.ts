@@ -4,7 +4,7 @@
 
 import type { Activity, SensitiveWrite } from "../core/activity.js";
 import type { Posture } from "../agents/profiles.js";
-import type { SessionLogFormat, SessionSettings, ToolCall } from "../agents/transcripts.js";
+import type { SessionLogFormat, SessionSettings, ToolCall, TokenUsage } from "../agents/transcripts.js";
 import type { FileChange } from "../recorders/git-tree.js";
 
 export type { Activity, FileChange, Posture, SensitiveWrite, ToolCall };
@@ -25,6 +25,8 @@ export interface TrackhoundOptions {
    */
   detach?: boolean;
   onAgentDone?: (exitCode: number) => void;
+  /** The process of a session that was already running when recording began */
+  attachedPid?: number;
 }
 
 export interface RunResult {
@@ -62,6 +64,10 @@ export interface RunSummary {
   daemonSockets: number;
   /** Tool calls listed in the agent's own session log; absent when no log was found */
   toolCalls?: number;
+  /** What the person typed, per the agent's session log */
+  prompts?: number;
+  /** Files that are only the agent's own housekeeping (see FileActivity.internal) */
+  internalFiles?: number;
   sensitiveWrites?: number;
   exposedListeners?: number;
   backgroundProcesses?: number;
@@ -85,7 +91,7 @@ export interface RunManifest {
     /** Approval and sandbox settings; present for agents Trackhound knows */
     posture?: Posture;
     /** The agent's own session log, when it wrote one during the run */
-    session?: { format: SessionLogFormat; path: string; settings: SessionSettings };
+    session?: { format: SessionLogFormat; path: string; settings: SessionSettings; usage?: TokenUsage };
   };
   repo: {
     root: string;

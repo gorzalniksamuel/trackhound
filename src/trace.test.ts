@@ -159,7 +159,9 @@ describe("activity", () => {
     expect(secretCategory("/etc/ssl/certs/ca.pem", ctx)).toBeNull();
     expect(secretCategory("/tmp/tmp4ku/pip/_vendor/certifi/cacert.pem", ctx)).toBeNull();
     // The agent reading its own login is expected
-    expect(secretCategory("/home/u/.claude/.credentials.json", ctx)).toBeNull();
+    // An agent's own login is a credential too: reported only when something other than the agent opens it
+    expect(secretCategory("/home/u/.claude/.credentials.json", ctx)).toBe("agent-token");
+    expect(secretCategory("/home/u/.claude/settings.json", ctx)).toBeNull();
   });
 
   it("condenses events into files, commands, endpoints and secrets", () => {
@@ -186,7 +188,7 @@ describe("activity", () => {
       ["/home/u/.bashrc", "home", 0, 1],
       ["/home/u/proj/.env", "repo", 1, 0],
     ]);
-    expect(a.secrets).toEqual([{ path: "/home/u/proj/.env", category: "env", access: "read" }]);
+    expect(a.secrets).toEqual([{ path: "/home/u/proj/.env", category: "env", access: "read", by: [0] }]);
     expect(a.network.filter((n) => !n.local).map((n) => n.address)).toEqual(["1.2.3.4"]);
     expect(a.network.find((n) => n.daemon)?.daemon).toBe("docker");
   });

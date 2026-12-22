@@ -73,6 +73,26 @@ and `trackhound run` exits with the agent's exit code.
 
 ---
 
+## What a record tells you
+
+Beyond the raw trace, every record is joined to the agent's own session log (Claude Code and Codex):
+
+- **What happened**: the prompts, the agent's tool calls, the commands each call started (exit code, duration, files, endpoints) and the replies, in time order.
+- **Who did it**: every file, endpoint and credential file names what touched it: the agent's own process, or a numbered command.
+- **Task or housekeeping**: commands are split into those the model asked for and those the agent started on its own (hooks, MCP servers, its own git and search calls). Files that are only the agent's housekeeping are hidden by default; one select shows them.
+- **Model and tokens** used during the run.
+
+### Export for analysis
+
+Each run has **Download for an LLM (Markdown)** and **Download JSON** in the dashboard, and the run list has **Export these N runs** for the current filter. The same over HTTP:
+
+```
+GET /api/runs/<id>/export?format=md|json
+GET /api/export?q=&risk=&agent=&repo=&flag=&from=&to=[&full=1]
+```
+
+The Markdown is one self-contained document that explains how it was recorded; the JSON carries everything.
+
 ## Monitor every agent session
 
 To record every session of the agents on a machine, without changing how
@@ -92,9 +112,14 @@ exit status is the agent's, and the prompt returns as soon as the agent
 exits. No root, no daemon. Add `--dashboard` to also keep the dashboard
 running as a systemd user service.
 
-- **Sessions already running** cannot be picked up (attaching to a running
-  process needs root on most systems); they are recorded from their next
-  start. The dashboard lists running sessions and marks which are recorded.
+- **Sessions already running** are recorded from their next start. To record
+  them from now on without restarting them, run `sudo trackhound attach --all`
+  once (most systems let only root attach to a running process; with `sudo`
+  the records still go to the history of the session's owner). An attached
+  session is recorded from that moment until it ends, and runs somewhat
+  slower until then, because the fast kernel-side filter can only be set up
+  for a process Trackhound starts. The dashboard lists running sessions and
+  marks which are recorded.
 - **History** is kept in `~/.local/share/trackhound/runs`, outside your
   projects, forever by default. `trackhound settings --keep-days 30` (or the
   dashboard) removes finished records older than that after each run.
@@ -258,6 +283,7 @@ trackhound setup [--dashboard]          Record every installed agent, in one ste
 trackhound agents                       Agents installed, recorded and running now
 trackhound agents enable <name...>      Record every session of these commands
 trackhound agents disable <name...|--all>
+trackhound attach <pid...|--all>        Record sessions that are already running
 trackhound settings [--keep-days <n>]   How long records are kept (0 = forever)
 trackhound report [run-id]              Show a report (default: latest run)
     --html                 Write the HTML report and print its path

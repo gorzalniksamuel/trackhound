@@ -13,6 +13,8 @@ import { loadConfig, saveConfig } from "../core/config.js";
 import { listSessions } from "../core/sessions.js";
 import { addToProfile, agentStatus, disableAgent, enableAgent, profileReady } from "../core/shims.js";
 import { findRuns, loadEvents, loadPatch, loadRun, EventQuery } from "./data.js";
+import { runExportJson, runExportMarkdown, runsExportJson } from "./export.js";
+import { filterRuns } from "./filters.js";
 import { PAGE } from "./page.js";
 
 export interface DashboardOptions {
@@ -24,8 +26,9 @@ export interface DashboardOptions {
   cli?: string;
 }
 
-function send(res: ServerResponse, status: number, type: string, body: string): void {
+function send(res: ServerResponse, status: number, type: string, body: string, extra: Record<string, string> = {}): void {
   res.writeHead(status, {
+    ...extra,
     "Content-Type": `${type}; charset=utf-8`,
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -69,6 +72,25 @@ function eventQuery(search: URLSearchParams): EventQuery {
   };
 }
 
+/** A response the browser saves as a file. The name is built from plain characters only. */
+function download(res: ServerResponse, type: string, name: string, body: string): void {
+  const filename = name.replace(/[^A-Za-z0-9._-]/g, "_");
+  send(res, 200, type, body, { "Content-Disposition": `attachment; filename="${filename}"` });
+}
+
+/** The filters of the run list, as the page sends them: the same ones `filterRuns` takes. */
+function listFilter(search: URLSearchParams) {
+  const text = (name: string) => search.get(name) || undefined;
+  const time = (name: string) => {
+    const at = Number(search.get(name) || NaN);
+    return Number.isFinite(at) ? at : undefined;
+  };
+  return { q: text("q"), risk: text("risk"), agent: text("agent"), repo: text("repo"), flag: text("flag"), from: time("from"), to: time("to") };
+}
+
+/** Full records are read one by one: more than this many in one answer is refused. */
+const MAX_FULL_RECORDS = 200;
+
 const MAX_BODY_BYTES = 16 * 1024;
 
 class Refused extends Error {
@@ -111,7 +133,7 @@ async function readChange(req: IncomingMessage): Promise<Record<string, unknown>
   throw new Refused(400, "not a JSON object");
 }
 
-async function systemStatus(manage: boolean) {
+async function systemStatus(manage: boolean, cli?: string) {
   const agents = await agentStatus();
   return {
     manage,
@@ -122,6 +144,8 @@ async function systemStatus(manage: boolean) {
     sessions: await listSessions(agents.map((a) => a.name)),
     settings: await loadConfig(),
     store: centralRunsDir(),
+    // Attaching to running sessions needs more rights than the dashboard has: the command to run by hand
+    attachCommand: `sudo ${process.execPath} ${cli || "trackhound"} attach --all`,
   };
 }
 
@@ -158,7 +182,7 @@ export function createDashboardServer(options: DashboardOptions): Server {
         } else {
           await saveConfig({ ...(await loadConfig()), ...body });
         }
-        return json(res, 200, await systemStatus(manage));
+        return json(res, 200, await systemStatus(manage, options.cli));
       }
 
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -168,14 +192,44 @@ export function createDashboardServer(options: DashboardOptions): Server {
 
       if (pathname === "/" || pathname === "/index.html") return send(res, 200, "text/html", PAGE);
       if (pathname === "/api/runs") return json(res, 200, { dirs, store: centralRunsDir(), runs: await findRuns(dirs) });
-      if (pathname === "/api/system") return json(res, 200, await systemStatus(manage));
+      if (pathname === "/api/system") return json(res, 200, await systemStatus(manage, options.cli));
 
-      const one = /^\/api\/runs\/([^/]+)(\/patch|\/events)?$/.exec(pathname);
+      if (pathname === "/api/export") {
+        const query = new URLSearchParams(search);
+        const filter = listFilter(query);
+        const exportedAt = new Date().toISOString();
+        const matching = filterRuns(await findRuns(dirs), filter);
+        const out = runsExportJson(matching, filter, exportedAt);
+        if (query.get("full") === "1") {
+          if (matching.length > MAX_FULL_RECORDS) {
+            return json(res, 413, { error: `${matching.length} runs match; full records are exported for at most ${MAX_FULL_RECORDS} at a time. Narrow the filters.` });
+          }
+          for (const item of out.runs) {
+            if (item.state !== "finished") continue;
+            const run = await loadRun(dirs, String(item.id));
+            if (run && run.state === "finished") item.record = runExportJson(run, exportedAt);
+          }
+        }
+        return download(res, "application/json", `trackhound-runs-${exportedAt.replace(/:/g, "-")}.json`, JSON.stringify(out, null, 1));
+      }
+
+      const one = /^\/api\/runs\/([^/]+)(\/patch|\/events|\/export)?$/.exec(pathname);
       const id = one && decode(one[1]);
       if (one && id) {
         if (one[2] === "/events") {
           const log = await loadEvents(dirs, id, eventQuery(new URLSearchParams(search)));
           return log ? json(res, 200, log) : json(res, 404, { error: "not found" });
+        }
+        if (one[2] === "/export") {
+          const format = new URLSearchParams(search).get("format") || "md";
+          if (format !== "md" && format !== "json") return json(res, 400, { error: "unknown format: use md or json" });
+          const run = await loadRun(dirs, id);
+          if (!run) return json(res, 404, { error: "not found" });
+          if (run.state === "recording") return json(res, 409, { error: "this run is still recording; it can be exported once the agent has finished" });
+          const exportedAt = new Date().toISOString();
+          if (format === "json") return download(res, "application/json", `trackhound-${id}.json`, JSON.stringify(runExportJson(run, exportedAt), null, 1));
+          const patch = run.hasPatch ? await loadPatch(dirs, id) : null;
+          return download(res, "text/markdown", `trackhound-${id}.md`, runExportMarkdown(run, exportedAt, patch));
         }
         if (one[2]) {
           const patch = await loadPatch(dirs, id);

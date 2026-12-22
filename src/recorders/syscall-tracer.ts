@@ -83,6 +83,28 @@ export function tracedArgv(tracer: TracerInfo, logPath: string, argv: string[]):
   ];
 }
 
+/**
+ * The command line that attaches the tracer to processes that are already
+ * running. The kernel-side filter (seccomp) can only be set up for a process
+ * the tracer starts, so an attached process is stopped at every system call
+ * and runs slower than one started through Trackhound. When the tracer ends
+ * it lets go of the processes; it never stops them.
+ */
+export function attachArgv(tracer: TracerInfo, logPath: string, pids: number[]): string[] {
+  return [
+    tracer.bin,
+    "-f",
+    "--quiet=attach,personality",
+    "-y",
+    "-ttt",
+    "-s", "4096",
+    "-e", "signal=none",
+    "-e", `trace=${TRACED_SYSCALLS.map((s) => `?${s}`).join(",")}`,
+    "-o", logPath,
+    ...pids.flatMap((pid) => ["-p", String(pid)]),
+  ];
+}
+
 // ============================================================================
 // Log parsing
 // ============================================================================
@@ -118,6 +140,8 @@ export type TraceEvent =
   | { kind: "listen"; ts: number; pid: number; family: "inet" | "inet6"; address: string; port: number }
   /** io_uring was set up: this program's later I/O may bypass the trace */
   | { kind: "io_uring"; ts: number; pid: number; program: string }
+  /** `pid` started the process or thread `child` */
+  | { kind: "spawn"; ts: number; pid: number; child: number; thread?: true }
   /** A process (not a thread) ended */
   | { kind: "exit"; ts: number; pid: number; program: string; code?: number; signal?: string }
   | {
@@ -337,6 +361,7 @@ export class TraceInterpreter {
             for (const [fd, p] of early) this.fdTable(parent).set(fd, p);
             this.fdTables.delete(child);
           }
+          return { kind: "spawn", ts, pid: parent, child, thread: true };
         } else {
           // A new process starts with a copy of its parent's descriptors,
           // runs the same program, and continues any sandbox setup.
@@ -345,7 +370,7 @@ export class TraceInterpreter {
           if (program && !this.programOf.has(child)) this.programOf.set(child, program);
           if (this.inSetup.has(parent)) this.inSetup.add(child);
         }
-        return null;
+        return { kind: "spawn", ts, pid: parent, child };
       }
 
       case "unshare":
