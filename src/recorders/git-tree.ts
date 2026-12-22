@@ -41,8 +41,9 @@ export async function isGitRepo(cwd: string): Promise<boolean> {
 /**
  * Snapshot the working tree below `cwd`; returns a tree id, or null outside
  * a git repository. Ignored files (.gitignore) are not part of the snapshot.
+ * Files git could not add are left out and named in `leftOut`.
  */
-export async function snapshotTree(cwd: string): Promise<string | null> {
+export async function snapshotTree(cwd: string, leftOut?: Set<string>): Promise<string | null> {
   if (!(await isGitRepo(cwd))) return null;
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "trackhound-index-"));
@@ -68,7 +69,14 @@ export async function snapshotTree(cwd: string): Promise<string | null> {
     await fs.writeFile(tmpExcludes, (await globalExcludes(cwd)) + "\n.trackhound/\n");
 
     const env = { GIT_INDEX_FILE: tmpIndex };
-    await git(cwd, ["-c", `core.excludesFile=${tmpExcludes}`, "add", "-A", "--", "."], env);
+    // A file that cannot be added (unreadable, or gone again while an agent
+    // is at work in the same tree) must not cost the whole snapshot: git
+    // adds the rest, reports the failure, and the tree is written without it.
+    await git(cwd, ["-c", `core.excludesFile=${tmpExcludes}`, "add", "-A", "--ignore-errors", "--", "."], env).catch((error: { stderr?: string }) => {
+      // error: open("dir/file"): Permission denied
+      for (const m of String(error?.stderr ?? "").matchAll(/^error: (?:open|unable to index file)[ (]['"](.+?)['"]/gm)) leftOut?.add(m[1]);
+      if (leftOut && leftOut.size === 0) leftOut.add("(git did not name it)");
+    });
     return (await git(cwd, ["write-tree"], env)).trim();
   } catch {
     return null;
@@ -94,6 +102,77 @@ async function globalExcludes(cwd: string): Promise<string> {
   } catch {
     return "";
   }
+}
+
+/**
+ * Whether each of `paths` (absolute) existed when the snapshot `tree` was
+ * taken. Only paths the snapshot covers get an answer: files below `cwd`
+ * that are not ignored, not git's own and not inside another repository.
+ * With `ignoreRulesChanged`, a path missing from the snapshot may have been
+ * an ignored file then, so only "it existed" is answered.
+ */
+export async function existedBefore(
+  cwd: string,
+  tree: string,
+  paths: string[],
+  opts: { ignoreRulesChanged?: boolean } = {}
+): Promise<Map<string, boolean>> {
+  const answers = new Map<string, boolean>();
+  const asked = new Map<string, string>(); // relative -> absolute
+  for (const p of paths) {
+    const rel = path.relative(cwd, p);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const parts = rel.split(path.sep);
+    if (parts.includes(".git") || parts[0] === ".trackhound") continue;
+    asked.set(rel, p);
+  }
+  if (asked.size === 0) return answers;
+
+  let listing: string;
+  try {
+    listing = await git(cwd, ["ls-tree", "-r", "-z", tree]);
+  } catch {
+    return answers;
+  }
+  const inTree = new Set<string>();
+  const otherRepos: string[] = [];
+  for (const entry of listing.split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const name = entry.slice(tab + 1);
+    if (entry.startsWith("160000 ")) otherRepos.push(name + "/");
+    else inTree.add(name);
+  }
+
+  const missing: string[] = [];
+  for (const [rel, abs] of asked) {
+    if (inTree.has(rel)) answers.set(abs, true);
+    else if (!otherRepos.some((r) => rel.startsWith(r))) missing.push(rel);
+  }
+  if (missing.length === 0 || opts.ignoreRulesChanged) return answers;
+
+  const ignored = await ignoredPaths(cwd, missing);
+  if (ignored) {
+    for (const rel of missing) if (!ignored.has(rel)) answers.set(asked.get(rel)!, false);
+  }
+  return answers;
+}
+
+/** Which of `relPaths` git's ignore rules match; null when git cannot say. */
+function ignoredPaths(cwd: string, relPaths: string[]): Promise<Set<string> | null> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      "git", ["check-ignore", "-z", "--stdin"],
+      { cwd, maxBuffer: MAX_BUFFER },
+      (error, stdout) => {
+        // Exit status 1 only means that none of the paths is ignored
+        if (error && (error as { code?: unknown }).code !== 1) return resolve(null);
+        resolve(new Set(stdout.split("\0").filter(Boolean)));
+      }
+    );
+    child.stdin?.on("error", () => resolve(null));
+    child.stdin?.end(relPaths.join("\0") + "\0");
+  });
 }
 
 export async function diffTrees(

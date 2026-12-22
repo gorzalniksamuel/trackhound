@@ -110,7 +110,8 @@ export type TraceEvent =
       setup?: true;
     }
   | { kind: "delete"; ts: number; pid: number; path: string; setup?: true; dir?: true }
-  | { kind: "rename"; ts: number; pid: number; from: string; to: string; setup?: true }
+  /** `exclusive`: the call fails when `to` exists, so it replaced nothing */
+  | { kind: "rename"; ts: number; pid: number; from: string; to: string; exclusive?: true; setup?: true }
   /** A process started building a sandbox; `tool` is the program doing it */
   | { kind: "sandbox"; ts: number; pid: number; tool: string }
   /** A socket was bound to a port: something can connect to this machine */
@@ -463,6 +464,7 @@ export class TraceInterpreter {
           kind: "rename", ts, pid,
           from: this.resolve(pid, from, at ? a[0] : undefined),
           to: this.resolve(pid, to, at ? a[2] : undefined),
+          ...(call.name === "renameat2" && /RENAME_NOREPLACE/.test(a[4] ?? "") ? { exclusive: true as const } : {}),
         };
       }
 

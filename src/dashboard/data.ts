@@ -11,6 +11,9 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { createInterface } from "readline";
 import { readTrace, TraceEvent } from "../recorders/syscall-tracer.js";
+import { centralRunsDir } from "../core/paths.js";
+import { detectAgent } from "../agents/profiles.js";
+import { eventSeries, matchesEvent, EventFilter, EventLike } from "./filters.js";
 import type { Activity, FileChange, RunManifest, RunSummary, ToolCall } from "../types/index.js";
 
 export interface RunListItem {
@@ -63,15 +66,7 @@ interface FoundRun extends RunListItem {
 const SERIES: SeriesName[] = ["commands", "reads", "writes", "network", "other"];
 
 function seriesOf(event: { kind: string; write?: boolean }): SeriesName {
-  switch (event.kind) {
-    case "exec": return "commands";
-    case "open": return event.write ? "writes" : "reads";
-    case "delete":
-    case "rename": return "writes";
-    case "connect":
-    case "listen": return "network";
-    default: return "other";
-  }
+  return eventSeries(event as EventLike) as SeriesName;
 }
 
 async function readJson<T>(file: string): Promise<T | null> {
@@ -97,17 +92,39 @@ function timeFromId(id: string): string | null {
   return m ? `${m[1]}T${m[2]}:${m[3]}:${m[4]}.000Z` : null;
 }
 
-async function runsOf(repo: string): Promise<FoundRun[]> {
-  const runsDir = path.join(repo, ".trackhound", "runs");
+interface StartNote {
+  startedAt?: string;
+  cwd?: string;
+  command?: string[];
+  name?: string;
+}
+
+/** Finished records do not change, except when rewritten: remembered by the manifest's time stamp. */
+const finishedCache = new Map<string, { mtimeMs: number; run: FoundRun }>();
+
+/**
+ * The runs in one runs directory. `repo` is where they ran; for the user's
+ * own store (null) each record says so itself.
+ */
+async function runsIn(runsDir: string, repo: string | null): Promise<FoundRun[]> {
   const found: FoundRun[] = [];
 
   for (const id of await subdirs(runsDir)) {
     const dir = path.join(runsDir, id);
-    const manifest = await readJson<RunManifest>(path.join(dir, "manifest.json"));
+    const manifestFile = path.join(dir, "manifest.json");
+    const stat = await fs.stat(manifestFile).catch(() => null);
 
-    if (manifest?.run) {
-      found.push({
-        dir, id, repo,
+    if (stat) {
+      const cached = finishedCache.get(dir);
+      if (cached && cached.mtimeMs === stat.mtimeMs) {
+        found.push(cached.run);
+        continue;
+      }
+      const manifest = await readJson<RunManifest>(manifestFile);
+      if (!manifest?.run) continue;
+      const run: FoundRun = {
+        dir, id,
+        repo: repo ?? manifest.repo?.root ?? "unknown",
         state: "finished",
         timestamp: manifest.run.timestamp,
         name: manifest.run.name,
@@ -116,15 +133,23 @@ async function runsOf(repo: string): Promise<FoundRun[]> {
         durationMs: manifest.run.durationMs,
         exitCode: manifest.run.exitCode,
         summary: manifest.summary,
-      });
+      };
+      finishedCache.set(dir, { mtimeMs: stat.mtimeMs, run });
+      found.push(run);
       continue;
     }
 
     const trace = await fs.stat(path.join(dir, "trace.log")).catch(() => null);
-    const hasManifest = await fs.stat(path.join(dir, "manifest.json")).then(() => true, () => false);
-    const timestamp = timeFromId(id);
-    if (trace && !hasManifest && timestamp) {
-      found.push({ dir, id, repo, state: "recording", timestamp, traceBytes: trace.size });
+    const start = await readJson<StartNote>(path.join(dir, "start.json"));
+    const timestamp = start?.startedAt ?? timeFromId(id);
+    const where = repo ?? start?.cwd;
+    if (trace && timestamp && where) {
+      const command = Array.isArray(start?.command) ? start.command : undefined;
+      found.push({
+        dir, id, repo: where, state: "recording", timestamp, traceBytes: trace.size,
+        ...(command ? { command, agent: detectAgent(command)?.name } : {}),
+        ...(start?.name ? { name: start.name } : {}),
+      });
     }
   }
   return found;
@@ -140,14 +165,17 @@ async function find(dirs: string[]): Promise<FoundRun[]> {
     }
   }
 
-  const all: FoundRun[] = [];
-  for (const repo of repos) all.push(...(await runsOf(repo)));
-  return all.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const all: FoundRun[] = await runsIn(centralRunsDir(), null);
+  for (const repo of repos) all.push(...(await runsIn(path.join(repo, ".trackhound", "runs"), repo)));
+  const seen = new Set<string>();
+  return all
+    .filter((run) => !seen.has(run.id) && seen.add(run.id))
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
 /**
- * The runs recorded in the given directories and in the directories directly
- * inside them, newest first.
+ * The runs in the user's own store, in the given directories and in the
+ * directories directly inside them, newest first.
  */
 export async function findRuns(dirs: string[]): Promise<RunListItem[]> {
   return (await find(dirs)).map(({ dir: _dir, ...item }) => item);
@@ -243,6 +271,53 @@ export async function loadRun(dirs: string[], id: string): Promise<RunDetail | n
     timeline: await buildTimeline(path.join(dir, "events.jsonl")),
     hasPatch: await fs.stat(path.join(dir, "changes.patch")).then((s) => s.size > 0, () => false),
   };
+}
+
+export interface EventQuery extends EventFilter {
+  offset?: number;
+  limit?: number;
+}
+
+export interface EventLog {
+  /** Events recorded for the run */
+  total: number;
+  /** Events that pass the filter */
+  matched: number;
+  offset: number;
+  events: EventLike[];
+}
+
+const MAX_EVENTS_PER_PAGE = 1000;
+
+/** The run's events in time order, filtered, one page of them. */
+export async function loadEvents(dirs: string[], id: string, query: EventQuery): Promise<EventLog | null> {
+  const found = await locate(dirs, id);
+  if (!found) return null;
+
+  const offset = Math.max(0, Math.floor(query.offset ?? 0));
+  const limit = Math.min(MAX_EVENTS_PER_PAGE, Math.max(1, Math.floor(query.limit ?? 200)));
+  const log: EventLog = { total: 0, matched: 0, offset, events: [] };
+
+  try {
+    const lines = createInterface({ input: createReadStream(path.join(found.dir, "events.jsonl"), "utf-8"), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!line) continue;
+      let event: EventLike;
+      try {
+        event = JSON.parse(line);
+        delete event.runId;
+      } catch {
+        continue; // not an event line
+      }
+      log.total++;
+      if (!matchesEvent(event, query)) continue;
+      if (log.matched >= offset && log.events.length < limit) log.events.push(event);
+      log.matched++;
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return log;
 }
 
 const MAX_PATCH_BYTES = 2 * 1024 * 1024;

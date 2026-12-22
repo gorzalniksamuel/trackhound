@@ -87,17 +87,19 @@ describe("trackhound cli", () => {
     }
   });
 
-  it("says the snapshot failed, not that there is no repository, when git cannot read a file", () => {
+  it("names the file the snapshot had to leave out, and still diffs the rest, when git cannot read a file", () => {
     if (process.getuid?.() === 0) return; // root reads everything
     git(cwd, "init", "-q");
     fs.writeFileSync(path.join(cwd, "locked.txt"), "x");
     fs.chmodSync(path.join(cwd, "locked.txt"), 0o000);
 
-    const res = th(cwd, "run", "--no-trace", "--", process.execPath, "-e", "1");
+    const res = th(cwd, "run", "--no-trace", "--", process.execPath, "-e", 'require("fs").writeFileSync("made.txt", "x")');
 
     expect(res.status).toBe(0);
     const notes = readJson(cwd, "manifest.json").coverage.notes.join(" ");
-    expect(notes).toContain("snapshot of the working tree failed");
+    expect(notes).toContain("left out 1 file(s)");
+    expect(notes).toContain("locked.txt");
+    expect(readJson(cwd, "changes.json").map((c: any) => c.path)).toEqual(["made.txt"]);
     expect(notes).not.toContain("Not a git repository");
     expect(res.stdout).not.toContain("not a git repository");
   });
@@ -250,23 +252,32 @@ describe("trackhound cli", () => {
   it.runIf(canTrace)("marks only files the run made as created", () => {
     git(cwd, "init", "-q");
     fs.writeFileSync(path.join(cwd, "existing.txt"), "a\n");
+    fs.writeFileSync(path.join(cwd, "replaced.txt"), "a\n");
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "*.log\n");
     git(cwd, "add", "-A");
     git(cwd, "commit", "-qm", "init");
 
-    const res = th(cwd, "run", "--", "sh", "-c", "echo more >> existing.txt; echo new > new.txt; echo t > scratch.txt; rm scratch.txt");
+    const res = th(cwd, "run", "--", "sh", "-c", [
+      "echo more >> existing.txt",
+      "echo new > new.txt",
+      "echo t > scratch.txt; rm scratch.txt",
+      "echo t > debug.log; rm debug.log",
+      // The way editors and agents write: a temporary file moved into place
+      "echo w > written.txt.tmp; mv written.txt.tmp written.txt",
+      "echo r > replaced.txt.tmp; mv replaced.txt.tmp replaced.txt",
+    ].join("; "));
     expect(res.status).toBe(0);
 
     const files = Object.fromEntries(
       (readJson(cwd, "activity.json").files as any[]).map((f) => [path.relative(cwd, f.path), f])
     );
-    expect(files["existing.txt"]).toMatchObject({ created: false, writes: 1 });
-    expect(files["existing.txt"].maybeCreated).toBeUndefined();
-    // Removed again: nothing left to tell whether it was there before
-    expect(files["scratch.txt"]).toMatchObject({ created: false, maybeCreated: true, deleted: true });
-    if (fs.statSync(path.join(cwd, "new.txt")).birthtimeMs > 0) {
-      expect(files["new.txt"]).toMatchObject({ created: true });
-    } else {
-      expect(files["new.txt"]).toMatchObject({ created: false, maybeCreated: true });
-    }
+    const marker = (name: string) => (files[name].created ? "created" : files[name].maybeCreated ? "possibly" : "none");
+    expect(marker("existing.txt")).toBe("none");
+    expect(marker("replaced.txt")).toBe("none");
+    expect(marker("new.txt")).toBe("created");
+    expect(marker("written.txt")).toBe("created");
+    expect(marker("scratch.txt")).toBe("created");
+    // Ignored and removed again: nothing left to tell whether it was there before
+    expect(marker("debug.log")).toBe("possibly");
   });
 });

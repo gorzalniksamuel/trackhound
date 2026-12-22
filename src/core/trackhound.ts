@@ -12,7 +12,7 @@ import { createGzip } from "zlib";
 import { nanoid } from "nanoid";
 import { ProcessWrapper } from "../recorders/process-wrapper.js";
 import { detectTracer, tracedArgv, readTrace, TracerInfo } from "../recorders/syscall-tracer.js";
-import { snapshotTree, diffTrees, gitInfo, isGitRepo, FileChange } from "../recorders/git-tree.js";
+import { snapshotTree, diffTrees, gitInfo, isGitRepo, existedBefore, FileChange } from "../recorders/git-tree.js";
 import {
   Activity,
   ActivityCollector,
@@ -27,6 +27,9 @@ import {
 import { detectAgent, assessPosture, Posture } from "../agents/profiles.js";
 import { parseSessionLog, sessionLogFormat, SessionLog } from "../agents/transcripts.js";
 import { calculateRisk } from "./risk.js";
+import { rememberRepo, knownRepos } from "./registry.js";
+import { runDirFor, pruneRuns } from "./store.js";
+import { loadConfig } from "./config.js";
 import { ReportGenerator } from "../reports/report-generator.js";
 import { Coverage, RunManifest, RunResult, RunSummary, TrackhoundOptions } from "../types/index.js";
 
@@ -40,7 +43,7 @@ export class Trackhound {
 
   constructor(private options: TrackhoundOptions) {
     this.runId = this.generateRunId();
-    this.runDir = path.join(this.cwd, ".trackhound", "runs", this.runId);
+    this.runDir = runDirFor(options.store ?? "project", this.cwd, this.runId);
   }
 
   /**
@@ -56,10 +59,21 @@ export class Trackhound {
     const removeSignalHandlers = this.installSignalHandlers();
     try {
       await fs.mkdir(this.runDir, { recursive: true });
+      if ((this.options.store ?? "project") === "project") await rememberRepo(this.cwd);
+      // What is running, for anyone looking before the record is complete
+      await fs.writeFile(path.join(this.runDir, "start.json"), JSON.stringify({
+        id: this.runId,
+        startedAt: this.startTime.toISOString(),
+        cwd: this.cwd,
+        command: agentArgv,
+        ...(this.options.name ? { name: this.options.name } : {}),
+      }, null, 2));
 
-      const tracer = this.options.trace === false ? null : detectTracer();
+      const detected = this.options.trace === false ? null : detectTracer();
+      // Processes a detached run leaves behind must survive the tracer
+      const tracer = detected && this.options.detach ? { ...detected, killOnExit: false } : detected;
       const traceLog = path.join(this.runDir, "trace.log");
-      const treeBefore = await snapshotTree(this.cwd);
+      const treeBefore = await snapshotTree(this.cwd, this.leftOut);
 
       // A single argument containing spaces (`trackhound run "npm test"`) is
       // a shell command line; anything else is run directly, with no shell.
@@ -67,13 +81,40 @@ export class Trackhound {
         ? ["/bin/sh", "-c", agentArgv[0]]
         : agentArgv;
 
+      // The agent can tell that it is recorded, and a wrapper does not record it twice
+      const env: NodeJS.ProcessEnv = { ...process.env, TRACKHOUND_RUN_ID: this.runId };
+      delete env.TRACKHOUND_RECORDER;
+      delete env.TRACKHOUND_STDIO;
+      const started = reopenStdio(command, process.env.TRACKHOUND_STDIO);
+
+      let reported = false;
+      const report = (code: number) => {
+        if (reported) return;
+        reported = true;
+        this.options.onAgentDone?.(code);
+      };
+      // A detached run whose agent left processes running: say that the
+      // agent is done and write the record as it stands, while the tracer
+      // stays with those processes.
+      let early: Promise<unknown> | undefined;
+
       // Run the agent, unless we were told to stop while still setting up
       const exitCode = this.pendingSignal
         ? 128 + (osConstants.signals[this.pendingSignal] ?? 0)
-        : await this.processWrapper.spawn(tracer ? tracedArgv(tracer, traceLog, command) : command, {
+        : await this.processWrapper.spawn(tracer ? tracedArgv(tracer, traceLog, started) : started, {
             cwd: this.cwd,
+            env,
             viaTracer: !!tracer,
             onAgentExited: () => {
+              if (this.options.detach) {
+                early = (async () => {
+                  report((await agentExitCode(traceLog)) ?? 0);
+                  const after = treeBefore ? await snapshotTree(this.cwd, this.leftOut) : null;
+                  await this.finalize(agentArgv, 0, tracer, traceLog, treeBefore, after, true);
+                })().catch(() => undefined);
+                return;
+              }
+              if (this.options.quiet) return;
               console.error(
                 "\n🐕 The agent has exited; still tracing processes it left running. " +
                   "Trackhound finishes when they do (Ctrl-C stops them and writes the report now)."
@@ -81,9 +122,14 @@ export class Trackhound {
             },
           });
 
-      const treeAfter = treeBefore ? await snapshotTree(this.cwd) : null;
+      await early;
+      report(exitCode);
+      const treeAfter = treeBefore ? await snapshotTree(this.cwd, this.leftOut) : null;
 
-      return await this.finalize(agentArgv, exitCode, tracer, traceLog, treeBefore, treeAfter);
+      const result = await this.finalize(agentArgv, exitCode, tracer, traceLog, treeBefore, treeAfter);
+      const { retentionDays } = await loadConfig();
+      if (retentionDays > 0) await pruneRuns(retentionDays, await knownRepos()).catch(() => 0);
+      return result;
     } finally {
       removeSignalHandlers();
     }
@@ -95,6 +141,8 @@ export class Trackhound {
    */
   private installSignalHandlers(): () => void {
     const forward = (signal: NodeJS.Signals) => {
+      // Stopping the tracer of a detached run would break what the agent left running
+      if (this.options.detach && this.processWrapper.onlyBackgroundLeft()) return;
       if (this.processWrapper.isRunning()) {
         this.processWrapper.kill(signal);
       } else {
@@ -123,23 +171,41 @@ export class Trackhound {
     };
   }
 
+  /** Files the git snapshots could not take in */
+  private leftOut = new Set<string>();
+
   private async finalize(
     agentArgv: string[],
     tracerExitCode: number,
     tracer: TracerInfo | null,
     traceLog: string,
     treeBefore: string | null,
-    treeAfter: string | null
+    treeAfter: string | null,
+    /** Written while processes the agent left behind are still being traced */
+    provisional = false
   ): Promise<RunResult> {
     const durationMs = Date.now() - this.startTime.getTime();
     const warnings: string[] = [];
     const notes: string[] = [];
+    if (provisional) {
+      notes.push(
+        "Processes the agent left running were still going when this record was written. " +
+          "It covers the run up to the agent's exit and is rewritten in full when they end."
+      );
+    }
 
     // --- Files changed, from git ------------------------------------------
     let changes: FileChange[] | null = null;
     if (treeBefore && treeAfter) {
       const diff = await diffTrees(this.cwd, treeBefore, treeAfter);
       changes = diff.changes;
+      if (this.leftOut.size > 0) {
+        const names = [...this.leftOut];
+        notes.push(
+          `The git snapshot left out ${names.length} file(s) git could not read or that were gone again: ` +
+            `${names.slice(0, 5).join(", ")}${names.length > 5 ? ", …" : ""}. Changes to them are not in the content diff.`
+        );
+      }
       await fs.writeFile(path.join(this.runDir, "changes.patch"), diff.patch);
     } else {
       notes.push(
@@ -152,9 +218,9 @@ export class Trackhound {
     // --- Everything else, from the kernel trace ---------------------------
     let activity: Activity | null = null;
     if (tracer) {
-      activity = await this.readActivity(traceLog);
+      activity = await this.readActivity(traceLog, treeBefore);
       await fs.writeFile(path.join(this.runDir, "activity.json"), JSON.stringify(activity, null, 2));
-      await gzipInPlace(traceLog);
+      if (!provisional) await gzipInPlace(traceLog);
     } else {
       const why = this.options.trace === false
         ? "tracing was switched off"
@@ -296,7 +362,7 @@ export class Trackhound {
     await fs.writeFile(path.join(this.runDir, "report.md"), generator.generateMarkdown());
     await fs.writeFile(path.join(this.runDir, "report.html"), generator.generateHtml());
 
-    console.log("\n" + generator.generateSummary());
+    if (!this.options.quiet) console.log("\n" + generator.generateSummary());
 
     return { runId: this.runId, durationMs, exitCode, warnings };
   }
@@ -333,13 +399,14 @@ export class Trackhound {
   }
 
   /** Condense the trace into activity.json and write events.jsonl. */
-  private async readActivity(traceLog: string): Promise<Activity> {
+  private async readActivity(traceLog: string, treeBefore: string | null): Promise<Activity> {
     const ctx = defaultZoneContext(this.cwd);
     const collector = new ActivityCollector(ctx);
     const events = createWriteStream(path.join(this.runDir, "events.jsonl"));
 
     try {
       for await (const event of readTrace(traceLog, this.cwd)) {
+        if (event.kind === "exec" && event.argv[3] === STDIO_LAUNCHER) continue; // ours, not the agent's
         collector.add(event);
 
         // events.jsonl is the readable timeline; the full, unfiltered record
@@ -357,7 +424,17 @@ export class Trackhound {
 
     await new Promise<void>((resolve) => events.end(resolve));
     const activity = collector.result();
-    await settleCreated(activity.files, collector.unsettled());
+    // Whether a file is new: the snapshot from before the run knows it for
+    // the files it covers, the file system for the rest.
+    const open = activity.files.filter((f) => f.maybeCreated);
+    const before = treeBefore && open.length
+      ? await existedBefore(this.cwd, treeBefore, open.map((f) => f.path), {
+          ignoreRulesChanged: activity.files.some(
+            (f) => (f.writes > 0 || f.deleted) && /\/(\.gitignore|\.git\/info\/exclude)$/.test(f.path)
+          ),
+        })
+      : undefined;
+    await settleCreated(activity.files, collector.unsettled(), before);
     return activity;
   }
 
@@ -405,6 +482,51 @@ function applyEvidence(posture: Posture, log: SessionLog | null, activity: Activ
   }
 
   posture.unattended = (posture.approvals === "bypassed" || posture.approvals === "none") && posture.sandbox === "off";
+}
+
+const STDIO_LAUNCHER = "trackhound-stdio";
+
+/**
+ * The command that starts `command` with some of its standard streams
+ * opened by name (`spec`: "1:/proc/123/fd/1,..."), instead of inherited
+ * through the tracer. See handOverToRecorder in cli.ts.
+ */
+function reopenStdio(command: string[], spec: string | undefined): string[] {
+  const streams = (spec ?? "").split(",").map((part) => /^([012]):(\/proc\/\d+\/fd\/[012])$/.exec(part)).filter((m) => m !== null);
+  if (streams.length === 0) return command;
+  const redirects = streams.map((m, i) => `${m![1]}${m![1] === "0" ? "<" : ">"}"$${i + 1}"`).join(" ");
+  return [
+    "/bin/sh", "-c", `exec ${redirects} || exit 126; shift ${streams.length}; exec "$@"`,
+    STDIO_LAUNCHER, ...streams.map((m) => m![2]), ...command,
+  ];
+}
+
+/**
+ * How the agent itself ended, read from the end of a trace that is still
+ * being written: the first process in the trace is the agent.
+ */
+async function agentExitCode(traceLog: string): Promise<number | null> {
+  try {
+    const handle = await fs.open(traceLog, "r");
+    try {
+      const { size } = await handle.stat();
+      const head = Buffer.alloc(Math.min(size, 64));
+      await handle.read(head, 0, head.length, 0);
+      const root = /^(\d+) /.exec(head.toString("utf-8"))?.[1];
+      if (!root) return null;
+      const tail = Buffer.alloc(Math.min(size, 1024 * 1024));
+      await handle.read(tail, 0, tail.length, size - tail.length);
+      const ended = new RegExp(`^${root} +[\\d.]+ \\+\\+\\+ (?:exited with (\\d+)|killed by (\\w+))`, "m").exec(tail.toString("utf-8"));
+      if (!ended) return null;
+      return ended[1] !== undefined
+        ? Number(ended[1])
+        : 128 + ((osConstants.signals as Record<string, number>)[ended[2]] ?? 0);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
 }
 
 async function gzipInPlace(file: string): Promise<void> {

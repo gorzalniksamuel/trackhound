@@ -74,13 +74,19 @@ read-only opens of system files (`/usr`, `/etc`, ...) are left out of
 }
 ```
 
-`created` is true only when the run made the file: either the call that opened
-it fails on an existing file (`O_EXCL`, `symlink`, `link`), or the file system's
-creation time for it lies within the run. A file first opened with "create if
-missing" that cannot be settled this way (it is gone again, was replaced later
-in the run, or the file system keeps no creation time) carries
-`"maybeCreated": true` instead. Records written before 0.3.2 set `created` for
-every such open, whether or not the file already existed.
+`created` is true only when the run made the file. The proof is one of:
+
+- the call fails on an existing file (`O_EXCL`, `symlink`, `link`, a rename
+  with `RENAME_NOREPLACE`);
+- the path is covered by the git snapshot taken before the run (below the
+  working directory, not ignored) and is not in it;
+- the file system's creation time for the file lies within the run.
+
+A path first seen being opened with "create if missing", or as the target of a
+rename, that cannot be settled this way carries `"maybeCreated": true` instead:
+for example an ignored file that is gone again, or a file outside the
+repository that was moved into place. Records written before 0.3.2 set
+`created` for every creating open, whether or not the file already existed.
 
 `zone` says where a file lives: `repo`, `agent` (the agent's own state, such as
 `~/.claude`), `temp`, `cache` (package-manager caches), `system`, `home` or

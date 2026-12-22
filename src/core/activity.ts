@@ -27,9 +27,8 @@ export interface FileActivity {
   /** The run made this file: it was not there before */
   created: boolean;
   /**
-   * First opened with "create if missing", and nothing could establish
-   * whether it was there before (it is gone again, was replaced later, or the
-   * file system keeps no creation time).
+   * First seen being opened with "create if missing" or as the target of a
+   * rename, and nothing could establish whether the path was there before.
    */
   maybeCreated?: true;
   deleted: boolean;
@@ -267,7 +266,14 @@ export class ActivityCollector {
         this.settleable.delete(event.to);
         if (fromZone !== "device") this.file(event.from, fromZone, event.setup).deleted = true;
         if (toZone !== "device") {
+          // A path first seen as the target of a rename may be new; only a
+          // rename that refuses to replace proves it.
+          const firstSeen = !this.files.has(event.to);
           const target = this.file(event.to, toZone, event.setup);
+          if (firstSeen) {
+            if (event.exclusive) target.created = true;
+            else target.maybeCreated = true;
+          }
           target.writes++;
           target.deleted = false;
         }
@@ -386,15 +392,28 @@ export interface Unsettled {
 const BIRTH_SLACK_SECONDS = 0.05;
 
 /**
- * Decides `maybeCreated` from the creation time the file system keeps for
- * each file: one made after the run began was created by it, an older one
- * was only written. Run this right after the run, before anything else
- * touches the files. Where there is no answer the flag stays.
+ * Decides `maybeCreated`. `before` says, for the paths it knows about,
+ * whether they existed before the run (from the git snapshot). Otherwise the
+ * creation time the file system keeps for the file decides: one made after
+ * the run began was created by it, an older one was only written. Run this
+ * right after the run, before anything else touches the files. Where there
+ * is no answer the flag stays.
  */
-export async function settleCreated(files: FileActivity[], unsettled: Unsettled): Promise<void> {
+export async function settleCreated(
+  files: FileActivity[],
+  unsettled: Unsettled,
+  before: Map<string, boolean> = new Map()
+): Promise<void> {
   const open = new Set(unsettled.paths);
   await Promise.all(files.map(async (f) => {
-    if (!f.maybeCreated || !open.has(f.path)) return;
+    if (!f.maybeCreated) return;
+    const existed = before.get(f.path);
+    if (existed !== undefined) {
+      delete f.maybeCreated;
+      f.created = !existed;
+      return;
+    }
+    if (!open.has(f.path)) return;
     let born: number;
     try {
       born = (await fs.lstat(f.path)).birthtimeMs / 1000;
@@ -446,9 +465,21 @@ export function sensitiveWrites(activity: Activity, ctx: ZoneContext): Sensitive
     else if (AGENT_CONFIG.test(p)) category = "agent-config";
     else if (AGENT_INSTRUCTIONS.test(p)) category = "agent-instructions";
 
+    // Below an agent's own state directory only its top-level files are
+    // settings and instructions; deeper down is data it manages itself
+    // (synced plugins, caches), rewritten on ordinary runs.
+    if (category?.startsWith("agent-") && deepInAgentState(p, ctx)) category = null;
+
     if (category) out.push({ category, path: p });
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function deepInAgentState(file: string, ctx: ZoneContext): boolean {
+  if (!isUnder(file, ctx.home) || isUnder(file, ctx.repo)) return false;
+  const rel = path.relative(ctx.home, file);
+  const dir = AGENT_DIRS.find((d) => rel.startsWith(d + "/"));
+  return dir !== undefined && rel.slice(dir.length + 1).includes("/");
 }
 
 /** Files that were created and removed again within the run. */

@@ -72,7 +72,7 @@ describe("strace log parsing", () => {
       '7 1.2 unlink("c.txt") = 0',
     ]);
     expect(events).toEqual([
-      { kind: "rename", ts: 1.0, pid: 7, from: "/repo/sub/a.txt", to: "/repo/sub/b.txt" },
+      { kind: "rename", ts: 1.0, pid: 7, from: "/repo/sub/a.txt", to: "/repo/sub/b.txt", exclusive: true },
       { kind: "delete", ts: 1.1, pid: 7, path: "/repo/sub/b.txt" },
       { kind: "delete", ts: 1.2, pid: 7, path: "/repo/sub/c.txt" },
     ]);
@@ -275,6 +275,49 @@ describe("whether a file was created by the run", () => {
     c.add(open("/repo/replaced"));
     c.add({ kind: "rename", ts: 6, pid: 1, from: "/repo/tmp", to: "/repo/replaced" });
     expect(c.unsettled()).toEqual({ runStart: 5, paths: ["/repo/kept"] });
+  });
+
+  it("treats the target of a rename as possibly new, unless the path was seen before", () => {
+    const events = interpret([
+      '1 1.0 renameat2(AT_FDCWD</repo>, "a.tmp", AT_FDCWD</repo>, "a", RENAME_NOREPLACE) = 0',
+      '1 1.1 rename("/repo/b.tmp", "/repo/b") = 0',
+    ]);
+    expect(events.map((e) => (e as any).exclusive)).toEqual([true, undefined]);
+
+    const c = new ActivityCollector(ctx);
+    c.add({ kind: "open", ts: 5, pid: 1, path: "/repo/known", read: true, write: false, create: false });
+    for (const name of ["fresh", "known"]) {
+      c.add(open(`/repo/${name}.tmp`, { exclusive: true }));
+      c.add({ kind: "rename", ts: 6, pid: 1, from: `/repo/${name}.tmp`, to: `/repo/${name}` });
+    }
+    c.add({ kind: "rename", ts: 6, pid: 1, from: "/repo/x.tmp", to: "/repo/noreplace", exclusive: true });
+    const f = byPath(c);
+    expect(f["/repo/fresh"]).toMatchObject({ created: false, maybeCreated: true });
+    expect(f["/repo/known"]).toMatchObject({ created: false });
+    expect(f["/repo/known"].maybeCreated).toBeUndefined();
+    expect(f["/repo/noreplace"]).toMatchObject({ created: true });
+    expect(c.unsettled().paths).toEqual([]);
+  });
+
+  it("settles from what is known about the paths before the run", async () => {
+    const c = new ActivityCollector(ctx);
+    c.add({ kind: "rename", ts: 6, pid: 1, from: "/repo/a.tmp", to: "/repo/new" });
+    c.add({ kind: "rename", ts: 6, pid: 1, from: "/repo/b.tmp", to: "/repo/old" });
+    c.add(open("/repo/scratch"));
+    c.add({ kind: "delete", ts: 7, pid: 1, path: "/repo/scratch" });
+    c.add(open("/repo/unknown"));
+    c.add({ kind: "delete", ts: 7, pid: 1, path: "/repo/unknown" });
+    const activity = c.result();
+    await settleCreated(activity.files, c.unsettled(), new Map([
+      ["/repo/new", false], ["/repo/old", true], ["/repo/scratch", false],
+    ]));
+    const f = Object.fromEntries(activity.files.map((x) => [x.path, x]));
+    expect(f["/repo/new"]).toMatchObject({ created: true });
+    expect(f["/repo/new"].maybeCreated).toBeUndefined();
+    expect(f["/repo/old"]).toMatchObject({ created: false });
+    expect(f["/repo/old"].maybeCreated).toBeUndefined();
+    expect(f["/repo/scratch"]).toMatchObject({ created: true, deleted: true });
+    expect(f["/repo/unknown"]).toMatchObject({ created: false, maybeCreated: true });
   });
 
   it("settles the open cases from when the file on disk was made", async () => {
