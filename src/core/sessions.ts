@@ -7,6 +7,7 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { stateDir } from "./paths.js";
+import { AGENT_PROFILES } from "../agents/profiles.js";
 
 export interface Session {
   pid: number;
@@ -85,8 +86,9 @@ async function bootTimeMs(): Promise<number> {
  * process) is not a session of its own.
  */
 export async function listSessions(agents: string[]): Promise<Session[]> {
-  if (process.platform !== "linux" || agents.length === 0) return [];
-  const names = new Set(agents);
+  if (process.platform !== "linux") return [];
+  // A running session shows the agent is there, whether or not its program is on this PATH
+  const names = new Set([...agents, ...AGENT_PROFILES.flatMap((p) => p.binaries)]);
   const boot = await bootTimeMs();
   const ticks = 100; // USER_HZ, fixed on Linux
   const found: Array<Session & { ppid: number }> = [];

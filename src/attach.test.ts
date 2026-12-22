@@ -49,6 +49,8 @@ beforeEach(() => {
     XDG_DATA_HOME: path.join(root, "data"),
     XDG_STATE_HOME: path.join(root, "state"),
     XDG_CONFIG_HOME: path.join(root, "config"),
+    // As on a machine where the agent is not on the PATH (CI): the running session alone must be enough
+    PATH: "/usr/bin:/bin",
   };
   delete env.TRACKHOUND_RUN_ID;
 });
