@@ -19,7 +19,7 @@ import { closeSync, fstatSync, openSync, writeSync } from "fs";
 import * as os from "os";
 import { constants as osConstants } from "os";
 import { fileURLToPath } from "url";
-import { centralRunsDir, shimDir } from "./core/paths.js";
+import { centralRunsDir, shimDir, stateDir } from "./core/paths.js";
 import { enableAgent, disableAgent, wrappedAgents, agentStatus, addToProfile, removeFromProfile, profileReady } from "./core/shims.js";
 import { descendants, listSessions } from "./core/sessions.js";
 import { AGENT_PROFILES } from "./agents/profiles.js";
@@ -105,6 +105,7 @@ program
   .option("--all", "Every agent session that is not recorded yet")
   .option("--agent <name>", "With --all: only sessions of this agent, such as claude")
   .action(async (pidArgs: string[], options: { all?: boolean; agent?: string }) => {
+    await logAttach(null, options.agent, `started: attach ${[...pidArgs, ...(options.all ? ["--all"] : [])].join(" ")}`);
     if (process.platform !== "linux") {
       console.error(chalk.red("Attaching to a running session works on Linux only."));
       process.exit(1);
@@ -112,6 +113,7 @@ program
     const tracer = detectTracer();
     if (!tracer) {
       console.error(chalk.red("strace is not installed or may not trace here (for example: sudo apt install strace)."));
+      await logAttach(null, options.agent, "stopped: no usable strace");
       process.exit(1);
     }
     const names = [...new Set([...AGENT_PROFILES.flatMap((p) => p.binaries), ...(await wrappedAgents())])];
@@ -144,14 +146,19 @@ program
     }
 
     const open = targets.filter((t) => !t.recorded);
-    for (const t of targets.filter((t) => t.recorded)) console.log(chalk.gray(`${t.pid} is already being recorded`));
+    for (const t of targets.filter((t) => t.recorded)) {
+      console.log(chalk.gray(`${t.pid} is already being recorded`));
+      await logAttach(t.pid, t.agent, "already recorded");
+    }
     if (open.length === 0 && !process.exitCode && !targets.some((t) => t.recorded && pidArgs.includes(String(t.pid)))) {
       console.log("Nothing to attach to: no agent session is running unrecorded.");
+      await logAttach(null, options.agent, `nothing to attach to (${sessions.length} session(s) seen, ${sessions.filter((s) => !s.recorded).length} unrecorded; caller uid ${caller})`);
     }
 
     const refused: number[] = [];
     for (const target of open) {
       const outcome = await attachTo(target.pid, target.agent, tracer);
+      await logAttach(target.pid, target.agent, outcome.ok ? `recording (${outcome.cwd})` : `${outcome.denied ? "refused" : "failed"}: ${outcome.reason}`);
       if (outcome.ok) console.log(chalk.green(`Recording ${target.agent ?? "process"} ${target.pid} from now on`) + chalk.gray(` (${outcome.cwd})`));
       else if (outcome.denied) refused.push(target.pid);
       else {
@@ -445,6 +452,43 @@ function openInBrowser(url: string): void {
 }
 
 interface PasswdEntry { name: string; gid: number; home: string }
+
+/**
+ * Keep a line about every attach attempt in attach.log, in the state folder
+ * of the person the session belongs to (with sudo: the one who called it), so
+ * a refusal or failure can be looked at after the terminal is gone.
+ */
+async function logAttach(pid: number | null, agent: string | undefined, result: string): Promise<void> {
+  const uid = process.getuid?.();
+  const via = process.env.SUDO_UID ? ` via sudo from uid ${process.env.SUDO_UID}` : "";
+  const line = `${new Date().toISOString()} ${pid === null ? "-" : `pid ${pid}`} ${agent ?? "process"} ${result} (as uid ${uid}${via})\n`;
+  try {
+    let owner = uid;
+    if (uid === 0) {
+      const of = pid === null ? null : (await fs.stat(`/proc/${pid}`).catch(() => null))?.uid;
+      owner = of ?? (process.env.SUDO_UID ? Number(process.env.SUDO_UID) : 0);
+    }
+    if (uid === 0 && owner !== 0) {
+      // As root: into the owner's folder, owned by the owner, never leaving root-owned folders behind
+      const entry = await passwdEntry(owner!);
+      if (!entry) return;
+      let dir = entry.home;
+      for (const part of [".local", "state", "trackhound"]) {
+        dir = path.join(dir, part);
+        const made = await fs.mkdir(dir).then(() => true, () => false);
+        if (made) await fs.chown(dir, owner!, entry.gid);
+      }
+      const file = path.join(dir, "attach.log");
+      await fs.appendFile(file, line);
+      await fs.chown(file, owner!, entry.gid);
+    } else {
+      await fs.mkdir(stateDir(), { recursive: true });
+      await fs.appendFile(path.join(stateDir(), "attach.log"), line);
+    }
+  } catch {
+    // Keeping the log never stops an attach
+  }
+}
 
 async function passwdEntry(uid: number): Promise<PasswdEntry | null> {
   const parse = (text: string) => {

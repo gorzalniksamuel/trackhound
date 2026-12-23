@@ -91,6 +91,7 @@ describe.runIf(canRun)("recording a session that is already running", () => {
     expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
     expect(res.stdout).toMatch(new RegExp(`Recording .*${pid}`));
+    expect(fs.readFileSync(path.join(root, "state", "trackhound", "attach.log"), "utf-8")).toMatch(new RegExp(`pid ${pid} .*recording`));
 
     // Listed as a recorded session while it runs
     const status = JSON.parse(th(["agents", "--json"]).stdout);
@@ -142,6 +143,10 @@ describe.runIf(canRun)("recording a session that is already running", () => {
     expect(res.stderr).toMatch(/sudo .*attach/);
     expect(fs.existsSync(runs()) ? fs.readdirSync(runs()) : []).toEqual([]);
     expect(agent!.exitCode).toBeNull();
+    // What happened is kept, so a refusal can be looked at later
+    const log = fs.readFileSync(path.join(root, "state", "trackhound", "attach.log"), "utf-8");
+    expect(log).toMatch(new RegExp(`started: attach ${pid}`));
+    expect(log).toMatch(new RegExp(`pid ${pid} .*refused`));
   }, 30000);
 
   it("refuses a process that does not exist", () => {
