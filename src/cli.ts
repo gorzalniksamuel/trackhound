@@ -16,6 +16,7 @@ import { createDashboardServer } from "./dashboard/server.js";
 import { knownRepos } from "./core/registry.js";
 import { spawn } from "child_process";
 import { closeSync, fstatSync, openSync, writeSync } from "fs";
+import * as fsSync from "fs";
 import * as os from "os";
 import { constants as osConstants } from "os";
 import { fileURLToPath } from "url";
@@ -459,9 +460,12 @@ interface PasswdEntry { name: string; gid: number; home: string }
  * a refusal or failure can be looked at after the terminal is gone.
  */
 async function logAttach(pid: number | null, agent: string | undefined, result: string): Promise<void> {
-  const uid = process.getuid?.();
-  const via = process.env.SUDO_UID ? ` via sudo from uid ${process.env.SUDO_UID}` : "";
-  const line = `${new Date().toISOString()} ${pid === null ? "-" : `pid ${pid}`} ${agent ?? "process"} ${result} (as uid ${uid}${via})\n`;
+  const uid = process.geteuid?.();
+  // One attempt is one line: newlines and other control characters in names or paths are written escaped
+  // eslint-disable-next-line no-control-regex
+  const clean = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+  const via = process.env.SUDO_UID ? ` via sudo from uid ${clean(process.env.SUDO_UID)}` : "";
+  const line = `${new Date().toISOString()} ${pid === null ? "-" : `pid ${pid}`} ${clean(agent ?? "process")} ${clean(result)} (as uid ${uid}${via})\n`;
   try {
     let owner = uid;
     if (uid === 0) {
@@ -469,24 +473,50 @@ async function logAttach(pid: number | null, agent: string | undefined, result: 
       owner = of ?? (process.env.SUDO_UID ? Number(process.env.SUDO_UID) : 0);
     }
     if (uid === 0 && owner !== 0) {
-      // As root: into the owner's folder, owned by the owner, never leaving root-owned folders behind
+      // As root: write as the owner, with the owner's own rights, so a link in their
+      // home can never lead root to write to or hand over a file that is not theirs
       const entry = await passwdEntry(owner!);
       if (!entry) return;
-      let dir = entry.home;
-      for (const part of [".local", "state", "trackhound"]) {
-        dir = path.join(dir, part);
-        const made = await fs.mkdir(dir).then(() => true, () => false);
-        if (made) await fs.chown(dir, owner!, entry.gid);
-      }
-      const file = path.join(dir, "attach.log");
-      await fs.appendFile(file, line);
-      await fs.chown(file, owner!, entry.gid);
+      asUser(entry.name, owner!, entry.gid, () => appendPrivately(path.join(entry.home, ".local", "state", "trackhound"), line));
     } else {
-      await fs.mkdir(stateDir(), { recursive: true });
-      await fs.appendFile(path.join(stateDir(), "attach.log"), line);
+      appendPrivately(stateDir(), line);
     }
   } catch {
     // Keeping the log never stops an attach
+  }
+}
+
+/**
+ * Append to attach.log in dir, readable by its owner alone: never through a
+ * symbolic or hard link, and never into a pipe or anything else not a plain file.
+ */
+function appendPrivately(dir: string, line: string): void {
+  fsSync.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+  const fd = fsSync.openSync(path.join(dir, "attach.log"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
+  try {
+    const st = fsSync.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) return;
+    fsSync.fchmodSync(fd, 0o600);
+    const bytes = Buffer.from(line);
+    for (let done = 0; done < bytes.length; ) done += fsSync.writeSync(fd, bytes, done);
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
+/** Run work (synchronously, so nothing else runs meanwhile) with the effective ids of another user, then become root again. */
+function asUser(name: string, uid: number, gid: number, work: () => void): void {
+  const groups = process.getgroups!();
+  try {
+    (process as NodeJS.Process & { initgroups(user: string, extraGroup: number): void }).initgroups(name, gid);
+    process.setegid!(gid);
+    process.seteuid!(uid);
+    work();
+  } finally {
+    process.seteuid!(0);
+    process.setegid!(0);
+    process.setgroups!(groups);
   }
 }
 
