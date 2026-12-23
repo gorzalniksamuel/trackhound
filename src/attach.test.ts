@@ -155,3 +155,26 @@ describe.runIf(canRun)("recording a session that is already running", () => {
     expect(res.stderr).toMatch(/4194000/);
   });
 });
+
+describe("the attach log", () => {
+  const logDir = () => path.join(root, "state", "trackhound");
+
+  it("is readable by its owner alone, and one attempt never looks like several", () => {
+    th(["attach", "--all", "--agent", "nobody\n2026-01-01T00:00:00.000Z pid 1 claude recording (/forged)"]);
+    const file = path.join(logDir(), "attach.log");
+    expect(fs.statSync(file).mode & 0o077).toBe(0);
+    const lines = fs.readFileSync(file, "utf-8").trimEnd().split("\n");
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z (-|pid \d+) /);
+    expect(lines.some((l) => l.startsWith("2026-01-01T"))).toBe(false);
+  });
+
+  it("does not write through a link that points somewhere else", () => {
+    fs.mkdirSync(logDir(), { recursive: true });
+    const elsewhere = path.join(root, "elsewhere.txt");
+    fs.writeFileSync(elsewhere, "keep\n");
+    fs.symlinkSync(elsewhere, path.join(logDir(), "attach.log"));
+    th(["attach", "4194000"]);
+    expect(fs.readFileSync(elsewhere, "utf-8")).toBe("keep\n");
+  });
+});
