@@ -460,11 +460,11 @@ interface PasswdEntry { name: string; gid: number; home: string }
  * a refusal or failure can be looked at after the terminal is gone.
  */
 async function logAttach(pid: number | null, agent: string | undefined, result: string): Promise<void> {
-  const uid = process.getuid?.();
-  const via = process.env.SUDO_UID ? ` via sudo from uid ${process.env.SUDO_UID}` : "";
+  const uid = process.geteuid?.();
   // One attempt is one line: newlines and other control characters in names or paths are written escaped
   // eslint-disable-next-line no-control-regex
   const clean = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+  const via = process.env.SUDO_UID ? ` via sudo from uid ${clean(process.env.SUDO_UID)}` : "";
   const line = `${new Date().toISOString()} ${pid === null ? "-" : `pid ${pid}`} ${clean(agent ?? "process")} ${clean(result)} (as uid ${uid}${via})\n`;
   try {
     let owner = uid;
@@ -477,7 +477,7 @@ async function logAttach(pid: number | null, agent: string | undefined, result: 
       // home can never lead root to write to or hand over a file that is not theirs
       const entry = await passwdEntry(owner!);
       if (!entry) return;
-      asUser(owner!, entry.gid, () => appendPrivately(path.join(entry.home, ".local", "state", "trackhound"), line));
+      asUser(entry.name, owner!, entry.gid, () => appendPrivately(path.join(entry.home, ".local", "state", "trackhound"), line));
     } else {
       appendPrivately(stateDir(), line);
     }
@@ -486,26 +486,32 @@ async function logAttach(pid: number | null, agent: string | undefined, result: 
   }
 }
 
-/** Append to attach.log in dir, readable by its owner alone, never through a link. */
+/**
+ * Append to attach.log in dir, readable by its owner alone: never through a
+ * symbolic or hard link, and never into a pipe or anything else not a plain file.
+ */
 function appendPrivately(dir: string, line: string): void {
   fsSync.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW } = fsSync.constants;
-  const fd = fsSync.openSync(path.join(dir, "attach.log"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600);
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+  const fd = fsSync.openSync(path.join(dir, "attach.log"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
   try {
+    const st = fsSync.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) return;
     fsSync.fchmodSync(fd, 0o600);
-    fsSync.writeSync(fd, line);
+    const bytes = Buffer.from(line);
+    for (let done = 0; done < bytes.length; ) done += fsSync.writeSync(fd, bytes, done);
   } finally {
     fsSync.closeSync(fd);
   }
 }
 
 /** Run work (synchronously, so nothing else runs meanwhile) with the effective ids of another user, then become root again. */
-function asUser(uid: number, gid: number, work: () => void): void {
+function asUser(name: string, uid: number, gid: number, work: () => void): void {
   const groups = process.getgroups!();
-  process.setgroups!([gid]);
-  process.setegid!(gid);
-  process.seteuid!(uid);
   try {
+    (process as NodeJS.Process & { initgroups(user: string, extraGroup: number): void }).initgroups(name, gid);
+    process.setegid!(gid);
+    process.seteuid!(uid);
     work();
   } finally {
     process.seteuid!(0);

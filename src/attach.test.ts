@@ -177,4 +177,22 @@ describe("the attach log", () => {
     th(["attach", "4194000"]);
     expect(fs.readFileSync(elsewhere, "utf-8")).toBe("keep\n");
   });
+
+  it("does not write into a file it shares with another name", () => {
+    fs.mkdirSync(logDir(), { recursive: true });
+    const elsewhere = path.join(root, "elsewhere.txt");
+    fs.writeFileSync(elsewhere, "keep\n", { mode: 0o644 });
+    fs.linkSync(elsewhere, path.join(logDir(), "attach.log"));
+    th(["attach", "4194000"]);
+    expect(fs.readFileSync(elsewhere, "utf-8")).toBe("keep\n");
+    expect(fs.statSync(elsewhere).mode & 0o777).toBe(0o644);
+  });
+
+  it.runIf(process.platform !== "win32")("does not hang when the log is a pipe nobody reads", () => {
+    fs.mkdirSync(logDir(), { recursive: true });
+    expect(spawnSync("mkfifo", [path.join(logDir(), "attach.log")]).status).toBe(0);
+    const res = spawnSync(process.execPath, [CLI, "attach", "4194000"], { cwd: root, env, encoding: "utf-8", timeout: 10000 });
+    expect(res.error).toBeUndefined();
+    expect(res.status).not.toBeNull();
+  }, 20000);
 });
